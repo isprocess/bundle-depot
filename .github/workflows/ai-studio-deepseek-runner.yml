@@ -7,8 +7,6 @@ on:
     types:
       - ai_studio_deepseek_batch_v1
       - ai_studio.runner_health_probe.v1
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
 
 permissions: {}
