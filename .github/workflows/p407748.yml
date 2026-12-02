@@ -116,6 +116,20 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: src/.node-version
+      - name: notary-auth-check
+        if: matrix.target == 'macos-arm64'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          xcrun notarytool history \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --output-format json > /tmp/notary-history.json
+          python3 -c "import json; d=json.load(open('/tmp/notary-history.json')); h=d.get('history', []); print('NOTARY_HISTORY', len(h)); print('NOTARY_LAST', (h[0].get('status', 'unknown') if h else 'none'))"
       - name: assert-files
         env:
           TARGET: ${{ matrix.target }}
