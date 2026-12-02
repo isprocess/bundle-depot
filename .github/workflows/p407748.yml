@@ -167,7 +167,21 @@ jobs:
               printf '1\n' > .ci-test-only
             fi
           fi
-          "$EXEC" run --source . --output "$RUNNER_TEMP/pkg-$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" --platform "$TARGET"
+          if [[ "$TARGET" == macos-* ]]; then
+            # bundle-tool 会清空插件环境，签名 Secrets 无法到达 build.mjs。
+            # macOS 直接执行同一构建脚本，保留相同 BUNDLE_* 上下文和输出合同。
+            export BUNDLE_SOURCE_ROOT="$PWD"
+            export BUNDLE_OUTPUT_DIR="$RUNNER_TEMP/pkg-$TARGET"
+            export BUNDLE_TAG="$TAG"
+            export BUNDLE_SOURCE_COMMIT_SHA="$SHA"
+            export BUNDLE_REQUEST_ID="$RID"
+            export BUNDLE_PLATFORM="$TARGET"
+            node scripts/release/build.mjs \
+              --platform "$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" \
+              --output "$BUNDLE_OUTPUT_DIR"
+          else
+            "$EXEC" run --source . --output "$RUNNER_TEMP/pkg-$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" --platform "$TARGET"
+          fi
       - name: upload-pkg
         uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874
         with:
