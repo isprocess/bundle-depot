@@ -376,7 +376,7 @@ jobs:
           from datetime import datetime, timedelta, timezone
 
           API_ROOT = "https://api.github.com"
-          RETENTION = timedelta(days=7)
+          RETENTION = timedelta(days=2)
           KEEP_SUCCESS = 20
           KEEP_FAILURE = 10
           MAX_DELETE = 1000
