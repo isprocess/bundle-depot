@@ -134,6 +134,8 @@ jobs:
           SHA: ${{ needs.validate.outputs.sha }}
           RID: ${{ needs.validate.outputs.rid }}
           TARGET: ${{ matrix.target }}
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
           H3_DESKTOP_WINDOWS_PUBLISHER_NAME: ${{ secrets.H3_DESKTOP_WINDOWS_PUBLISHER_NAME }}
@@ -149,6 +151,11 @@ jobs:
             *) EXEC="$EXEC.bin" ;;
           esac
           chmod +x "$EXEC"
+          # Windows 与 macOS 使用独立证书；macOS 的 P12 不能当作 Windows Authenticode。
+          if [[ "$TARGET" == macos-* ]]; then
+            export CSC_LINK="$MAC_CSC_LINK"
+            export CSC_KEY_PASSWORD="$MAC_CSC_KEY_PASSWORD"
+          fi
           cd src
           # bundle-tool 会清空插件环境；用源码根标记明确表达“未配置任何平台签名”的 test-only 构建。
           if [[ "$TARGET" == windows-* ]]; then
@@ -156,7 +163,7 @@ jobs:
               printf '1\n' > .ci-test-only
             fi
           else
-            if [[ -z "${CSC_NAME:-}" && -z "${APPLE_ID:-}" && -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -z "${APPLE_TEAM_ID:-}" ]]; then
+            if [[ -z "${CSC_LINK:-}" || -z "${CSC_KEY_PASSWORD:-}" || -z "${CSC_NAME:-}" || -z "${APPLE_ID:-}" || -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
               printf '1\n' > .ci-test-only
             fi
           fi
