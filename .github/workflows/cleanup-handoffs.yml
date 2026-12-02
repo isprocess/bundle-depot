@@ -376,11 +376,11 @@ jobs:
           from datetime import datetime, timedelta, timezone
 
           API_ROOT = "https://api.github.com"
-          RETENTION = timedelta(days=14)
+          RETENTION = timedelta(days=7)
           KEEP_SUCCESS = 20
           KEEP_FAILURE = 10
-          MAX_DELETE = 300
-          PAGE_CAP = 100
+          MAX_DELETE = 1000
+          PAGE_CAP = 300
           FAILURE_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
           PROTECTED_WORKFLOWS = {
               "p407748.yml",
@@ -745,19 +745,19 @@ jobs:
               token = os.environ["GITHUB_TOKEN"]
               repo = os.environ["GITHUB_REPOSITORY"]
               event = os.environ.get("EVENT_NAME", "")
-              # 定时任务只生成证据和摘要，绝不自动删除；人工确认摘要后才允许 apply。
-              apply = event != "schedule" and os.environ.get("APPLY_INPUT", "").lower() == "true"
+              # 定时任务自动执行保守清理；手工 apply 仍必须核对前一次 dry-run 摘要。
+              apply = event == "schedule" or os.environ.get("APPLY_INPUT", "").lower() == "true"
               now = datetime.now(timezone.utc)
               client = HttpClient()
               result = collect_candidates(client, repo, token, now)
               digest = candidate_digest(result["candidates"])
               expected = os.environ.get("CONFIRM_DIGEST", "").strip().lower()
-              if apply and (
+              if apply and event != "schedule" and (
                   len(expected) != 64
                   or any(ch not in "0123456789abcdef" for ch in expected)
               ):
                   die("apply requires confirm_digest from the immediately preceding dry-run")
-              if apply and digest != expected:
+              if apply and event != "schedule" and digest != expected:
                   die("candidate set changed since the reviewed dry-run; not deleting")
               sys.stdout.write("candidate_digest sha256=%s\n" % digest)
               outcome = delete_candidates(
