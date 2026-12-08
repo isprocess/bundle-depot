@@ -1,0 +1,22 @@
+{
+  "schema": "bundle-depot.cleanup-control.v1",
+  "repository": "isprocess/bundle-depot",
+  "repository_id": 1340512409,
+  "issued_at": "2026-12-08T13:00:41.510Z",
+  "valid_until": "2026-12-14T13:01:41.510Z",
+  "state": "paused",
+  "policy": {
+    "schedule_legacy": false,
+    "schedule_logs": false
+  },
+  "hold": {
+    "run_ids": [
+      48058119714,
+      48005655276,
+      47778976959
+    ],
+    "handoff_tags": [],
+    "archives": {}
+  },
+  "inflight": null
+}
