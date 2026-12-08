@@ -154,6 +154,10 @@ jobs:
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          CSC_INSTALLER_LINK: ${{ startsWith(matrix.target, 'macos-') && secrets.MAC_INSTALLER_CSC_LINK || '' }}
+          CSC_INSTALLER_KEY_PASSWORD: ${{ startsWith(matrix.target, 'macos-') && secrets.MAC_INSTALLER_CSC_KEY_PASSWORD || '' }}
+          # 固定探针已验过的公开 Installer 证书指纹，与应用签名身份分别匹配。
+          MAC_INSTALLER_CSC_NAME: ${{ startsWith(matrix.target, 'macos-') && 'B5161DF769898EAAA51039A218AD51C99E08F4B4' || '' }}
           H3_DESKTOP_WINDOWS_PUBLISHER_NAME: ${{ secrets.H3_DESKTOP_WINDOWS_PUBLISHER_NAME }}
           CSC_NAME: ${{ secrets.CSC_NAME }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
