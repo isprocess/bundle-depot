@@ -1,0 +1,2062 @@
+name: cleanup-handoffs-v2
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        required: false
+        type: choice
+        default: legacy
+        options: [legacy, logs_only]
+      apply:
+        required: true
+        type: boolean
+        default: false
+      confirm_digest:
+        required: false
+        type: string
+        default: ""
+      logs_target_run_id:
+        description: "手工日志预演和执行指定同一个 run ID"
+        type: string
+        required: false
+      logs_preview_run_id:
+        description: "手工执行使用的成功预演 run ID"
+        type: string
+        required: false
+      logs_artifact_id:
+        description: "预演产出的日志计划 artifact ID"
+        type: string
+        required: false
+      control_check:
+        description: "只在已暂停的控制分支写入一次权限验证提交，不删除内容"
+        type: boolean
+        required: false
+        default: false
+      control_check_run_id:
+        description: "权限验读使用的受保护、可读日志 run ID"
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: bundle-depot-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup-actions:
+    if: github.repository == 'isprocess/bundle-depot'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      actions: write
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      REPOSITORY_ID: ${{ github.repository_id }}
+      EVENT_NAME: ${{ github.event_name }}
+      APPLY_INPUT: ${{ inputs.apply }}
+      ACTION_INPUT: ${{ inputs.action }}
+      CONFIRM_DIGEST: ${{ inputs.confirm_digest }}
+      LOGS_TARGET_RUN_ID: ${{ inputs.logs_target_run_id }}
+      LOGS_PREVIEW_RUN_ID: ${{ inputs.logs_preview_run_id }}
+      LOGS_ARTIFACT_ID: ${{ inputs.logs_artifact_id }}
+      CONTROL_CHECK_INPUT: ${{ inputs.control_check }}
+      CONTROL_CHECK_RUN_ID: ${{ inputs.control_check_run_id }}
+      SCHEDULE_LOGS_APPLY: ${{ vars.BUNDLE_DEPOT_SCHEDULE_LOGS_APPLY }}
+      CURRENT_RUN_ID: ${{ github.run_id }}
+      CURRENT_RUN_ATTEMPT: ${{ github.run_attempt }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      WORKFLOW_REF: ${{ github.ref }}
+    steps:
+      - name: 准备清理脚本
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+          """按持久控制状态串行执行交接发布物、整 run 和日志清理。"""
+
+          import base64
+          import hashlib
+          import http.client
+          import io
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          CANONICAL_TEMPLATE = '{"schema":"bundle-depot-handoff.v1","project":"%s","tag":"%s","sha":"%s","rid":"%s","asset":"release-bundle.zip","size":%d,"sha256":"%s"}'
+          RETENTION_SECONDS = 2 * 60 * 60
+          KEYS = ["schema", "project", "tag", "sha", "rid", "asset", "size", "sha256"]
+          TAG_RE = re.compile(
+              r"^handoff-p(?P<project>[1-9][0-9]*)-(?P<rid>b-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-[0-9a-f]{12}-(?P<stamp>[0-9]{8}T[0-9]{6}Z))$"
+          )
+
+
+
+          API_ROOT = "https://api.github.com"
+          REPOSITORY = "isprocess/bundle-depot"
+          WORKFLOW_FILE = "cleanup-handoffs-v2.yml"
+          WORKFLOW_PATH = ".github/workflows/" + WORKFLOW_FILE
+          LEGACY_WORKFLOW_ID = 364231983
+          RETENTION = timedelta(days=2)
+          LOGS_RETENTION = timedelta(days=7)
+          RERUN_WINDOW = timedelta(days=30)
+          KEEP_SUCCESS = 20
+          KEEP_FAILURE = 10
+          MAX_DELETE = 250
+          PAGE_SIZE = 100
+          PAGE_CAP = 300
+          PROBE_CAP = 260
+          SCHEDULE_SCAN_BLOCK = 32
+          GUARD_CAP = 8
+          API_CAP = 500
+          LOG_DELETE_REST = 6
+          CONTROL_WRITE_GRAPHQL = 5
+          LOG_APPLY_GRAPHQL = 1 + CONTROL_WRITE_GRAPHQL
+          LOG_TARGET_PRECHECK_REST = 2
+          ISSUER_REST = 2
+          HANDOFF_PAGE_CAP = 20
+          PLAN_SCHEMA = "bundle-depot.logs-only.v3"
+          PLAN_FILENAME = "logs-plan.json"
+          PLAN_ARTIFACT = "bundle-depot-logs-plan"
+          MAX_PLAN_BYTES = 512 * 1024
+          SHA256_RE = re.compile(r"[0-9a-f]{64}")
+          SHA1_RE = re.compile(r"[0-9a-f]{40}")
+          FAILURE_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
+          PROTECTED_WORKFLOWS = {
+              "p407748.yml",
+              "p409081.yml",
+              "ai-studio-deepseek-runner.yml",
+          }
+          # 两条清理工作流的历史都保留，旧 ID 也用于保护路径变更前后的历史。
+          SELF_WORKFLOWS = {"cleanup-handoffs.yml", WORKFLOW_FILE}
+
+
+          def die(message):
+              text = str(message)
+              secret = os.environ.get("GITHUB_TOKEN") or ""
+              if secret:
+                  text = text.replace(secret, "[redacted]")
+              sys.stderr.write(text + "\n")
+              raise SystemExit(1)
+
+
+          def parse_github_time(value):
+              if not isinstance(value, str) or not value.endswith("Z"):
+                  die("missing retention timestamp")
+              try:
+                  parsed = datetime.fromisoformat(value[:-1]).replace(tzinfo=timezone.utc)
+              except ValueError:
+                  die("missing retention timestamp")
+              return parsed
+
+
+          def age_anchor(release):
+              if release.get("draft") is True:
+                  stamp = release.get("created_at")
+              else:
+                  stamp = release.get("published_at")
+              return parse_github_time(stamp)
+
+
+          def canonical_body(fields):
+              return CANONICAL_TEMPLATE % (
+                  fields["project"],
+                  fields["tag"],
+                  fields["sha"],
+                  fields["rid"],
+                  fields["size"],
+                  fields["sha256"],
+              )
+
+
+          def parse_canonical(body):
+              if not isinstance(body, str):
+                  return None
+              try:
+                  pairs = json.loads(body, object_pairs_hook=list)
+              except json.JSONDecodeError:
+                  return None
+              if not isinstance(pairs, list):
+                  return None
+              keys = [key for key, _value in pairs]
+              if keys != KEYS or len(set(keys)) != len(KEYS):
+                  return None
+              fields = {}
+              for key, value in pairs:
+                  fields[key] = value
+              if any(not isinstance(fields[key], str) for key in ("schema", "project", "tag", "sha", "rid", "asset", "sha256")):
+                  return None
+              if fields["schema"] != "bundle-depot-handoff.v1" or fields["asset"] != "release-bundle.zip":
+                  return None
+              if isinstance(fields["size"], bool) or not isinstance(fields["size"], int) or fields["size"] <= 0:
+                  return None
+              if len(fields["sha256"]) != 64 or any(ch not in "0123456789abcdef" for ch in fields["sha256"]):
+                  return None
+              if canonical_body(fields) != body:
+                  return None
+              return fields
+
+
+          def rid_time(tag):
+              match = TAG_RE.fullmatch(tag or "")
+              if not match:
+                  return None
+              try:
+                  parsed = datetime.strptime(match.group("stamp"), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+              except ValueError:
+                  return None
+              return parsed
+
+
+          def looks_like_handoff(release):
+              tag = str(release.get("tag_name") or "")
+              title = str(release.get("name") or "")
+              body = str(release.get("body") or "")
+              return tag.startswith("handoff-") or title.startswith("handoff-") or "bundle-depot-handoff.v1" in body
+
+
+          def is_strict_release(release):
+              tag = release.get("tag_name") or ""
+              match = TAG_RE.fullmatch(tag)
+              fields = parse_canonical(release.get("body"))
+              if match is None or fields is None or release.get("name") != tag:
+                  return False
+              if fields["project"] != match.group("project") or fields["rid"] != match.group("rid"):
+                  return False
+              assets = release.get("assets") or []
+              if len(assets) != 1 or assets[0].get("name") != "release-bundle.zip":
+                  return False
+              if assets[0].get("size") != fields["size"]:
+                  return False
+              if release.get("draft") is True:
+                  return True
+              return release.get("prerelease") is True
+
+
+          def expired(moment, now):
+              return now - moment >= timedelta(seconds=RETENTION_SECONDS)
+
+
+          class HttpClient:
+              def request(self, method, url, token, data=None):
+                  headers = {
+                      "Authorization": "Bearer " + token,
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "bundle-depot-actions-cleanup",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  }
+                  body = None
+                  if data is not None:
+                      body = json.dumps(data).encode("utf-8")
+                      headers["Content-Type"] = "application/json"
+                  request = urllib.request.Request(url, data=body, headers=headers, method=method)
+                  headers_only = method == "DELETE" or url.endswith(("/logs", "/zip"))
+                  limit = 0 if headers_only else (MAX_PLAN_BYTES if data is not None else None)
+                  return self.fetch(request, limit=limit)
+
+              def fetch(self, request, limit=None):
+                  """HTTP 状态原样交给调用者，尤其不跟随日志下载地址。"""
+                  class NoRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self, req, fp, code, msg, headers, newurl):
+                          return None
+
+                  opener = urllib.request.build_opener(NoRedirect)
+                  try:
+                      with opener.open(request, timeout=30) as response:
+                          if limit == 0:
+                              return response.status, response.headers, b""
+                          body = response.read() if limit is None else response.read(limit + 1)
+                          return response.status, response.headers, body
+                  except urllib.error.HTTPError as error:
+                      with error:
+                          return error.code, error.headers, b""
+                  except (OSError, http.client.HTTPException):
+                      return 0, {}, b""
+
+              def read_artifact(self, location):
+                  """仅取 GitHub 签发的计划 artifact，下载请求不附带 GitHub Token。"""
+                  try:
+                      parsed = urllib.parse.urlsplit(location)
+                      host = parsed.hostname or ""
+                      if (
+                          parsed.scheme != "https"
+                          or parsed.username is not None
+                          or parsed.password is not None
+                          or parsed.port not in (None, 443)
+                          or not host.endswith((".blob.core.windows.net", ".actions.githubusercontent.com"))
+                      ):
+                          raise ValueError
+                      status, _, body = self.fetch(urllib.request.Request(location), MAX_PLAN_BYTES)
+                  except (AttributeError, TypeError, ValueError):
+                      die("invalid plan artifact redirect")
+                  if status != 200 or len(body) > MAX_PLAN_BYTES:
+                      die("plan artifact download failed or exceeded size bound")
+                  return body
+
+
+          def json_value(payload, label):
+              try:
+                  return json.loads(payload.decode("utf-8"))
+              except (UnicodeError, json.JSONDecodeError):
+                  die("%s response was not JSON" % label)
+
+
+          def retry_after(headers):
+              for key, value in headers.items():
+                  if key.lower() == "retry-after":
+                      try:
+                          return min(max(int(value), 1), 60)
+                      except (TypeError, ValueError):
+                          return 5
+              return 5
+
+
+          def header(headers, key):
+              return next((value for name, value in headers.items() if name.lower() == key.lower()), "")
+
+
+          class BudgetedApi:
+              """同时约束 job API 请求总量和认证令牌的实时剩余配额。"""
+              def __init__(self, client, limit=API_CAP):
+                  self.client = client
+                  self.limit = limit
+                  self.rest = None
+                  self.graphql = None
+                  self.rest_reserve = 0
+                  self.graphql_reserve = 0
+
+              def request(self, method, url, token, data=None):
+                  kind = "graphql" if url == API_ROOT + "/graphql" else "rest"
+                  remaining = getattr(self, kind)
+                  reserved = getattr(self, kind + "_reserve")
+                  if self.limit <= 0 or (remaining is not None and remaining <= reserved):
+                      die("cleanup API request budget exhausted")
+                  self.limit -= 1
+                  result = (
+                      self.client.request(method, url, token) if data is None
+                      else self.client.request(method, url, token, data)
+                  )
+                  raw = header(result[1], "X-RateLimit-Remaining")
+                  remaining = int(raw) if re.fullmatch(r"[0-9]{1,10}", raw) else None
+                  previous = getattr(self, kind)
+                  setattr(self, kind, remaining if remaining is not None or previous is None else max(0, previous - 1))
+                  return result
+
+              def read_artifact(self, location):
+                  if self.limit <= 0:
+                      die("cleanup API request budget exhausted")
+                  self.limit -= 1
+                  return self.client.read_artifact(location)
+
+              def can_apply(self, rest, graphql):
+                  # 预留目标、保护样例和状态解除的回读；Unknown 配额不授权写入。
+                  return (
+                      self.can_read(rest, strict=True) and self.limit >= rest + graphql
+                      and self.graphql is not None and self.graphql >= graphql + self.graphql_reserve
+                  )
+
+              def can_read(self, rest, *, strict=False):
+                  return self.limit >= rest and (
+                      (not strict and self.rest is None)
+                      or (self.rest is not None and self.rest >= rest + self.rest_reserve)
+                  )
+
+              def pace_write(self):
+                  # 同一认证身份在各写入之间留出间隔，减少 GitHub 二级限流。
+                  time.sleep(1)
+
+
+          def list_pages(client, repo, token, url_template, item_key, label):
+              items = []
+              seen_ids = set()
+              page = 1
+              total_count = None
+              while page <= PAGE_CAP:
+                  url = url_template % page
+                  status, headers, payload = client.request("GET", url, token)
+                  if status in (403, 429):
+                      time.sleep(retry_after(headers))
+                      die("%s stopped with status %s" % (label, status))
+                  if status != 200:
+                      die("%s failed with status %s" % (label, status))
+                  value = json_value(payload, label)
+                  if not isinstance(value, dict):
+                      die("%s response was not an object" % label)
+                  count = value.get("total_count")
+                  if type(count) is not int or count < 0:
+                      die("%s total count was invalid" % label)
+                  if total_count is None:
+                      total_count = count
+                  if total_count != count:
+                      die("%s count changed while paging" % label)
+                  batch = value.get(item_key)
+                  if not isinstance(batch, list) or len(batch) > PAGE_SIZE:
+                      die("%s response missing %s" % (label, item_key))
+                  for item in batch:
+                      if not isinstance(item, dict):
+                          die("%s contained a non-object" % label)
+                      item_id = item.get("id")
+                      if type(item_id) is not int or item_id <= 0 or item_id in seen_ids:
+                          die("%s returned an invalid or duplicated id" % label)
+                      seen_ids.add(item_id)
+                      items.append(item)
+                  if len(batch) < PAGE_SIZE:
+                      if len(items) != total_count or 'rel="next"' in header(headers, "Link"):
+                          die("%s count mismatch" % label)
+                      return items, total_count
+                  if len(items) == total_count and 'rel="next"' not in header(headers, "Link"):
+                      return items, total_count
+                  page += 1
+              die("%s exceeded page cap" % label)
+
+
+          PY
+      - name: 准备整 run 候选逻辑
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+
+
+          def parse_time(value):
+              if not isinstance(value, str) or re.fullmatch(
+                  r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value
+              ) is None:
+                  return None
+              try:
+                  return datetime.fromisoformat(value[:-1]).replace(tzinfo=timezone.utc)
+              except ValueError:
+                  return None
+
+
+          def terminal_time(run, now):
+              started = parse_time(run.get("run_started_at") or run.get("created_at"))
+              ended = parse_time(run.get("updated_at"))
+              if run.get("status") == "completed" and run.get("conclusion") and (
+                  started is not None and ended is not None and started <= ended <= now
+              ):
+                  return ended
+              return None
+
+
+          def rerun_window_closed(created_at, started_at, ended, now):
+              """文档以首次运行计 30 天。从已核实的首次终态起算后严格超过 30 天才放行。"""
+              created = parse_time(created_at)
+              started = parse_time(started_at)
+              return (
+                  created is not None and started is not None and ended is not None
+                  and created <= started <= ended < now - RERUN_WINDOW
+              )
+
+
+          def workflow_basename(path):
+              return path.rsplit("/", 1)[-1]
+
+
+          def is_cleanup_workflow(path, workflow_id):
+              return workflow_id == LEGACY_WORKFLOW_ID or (
+                  isinstance(path, str) and workflow_basename(path) in SELF_WORKFLOWS
+              )
+
+
+          def is_protected(path):
+              return workflow_basename(path) in PROTECTED_WORKFLOWS
+
+
+          def conclusion_group(run):
+              conclusion = run.get("conclusion")
+              if conclusion == "success":
+                  return "success"
+              if conclusion in FAILURE_CONCLUSIONS:
+                  return "failure"
+              return "other"
+
+
+          def candidate_digest(candidates):
+              digest = hashlib.sha256()
+              for candidate in candidates:
+                  state = {
+                      "id": candidate["id"],
+                      "workflow_id": candidate["workflow_id"],
+                      "workflow": candidate["workflow"],
+                      "conclusion": candidate["conclusion"],
+                      "run_attempt": candidate["run_attempt"],
+                      "created_at": candidate["created_at"],
+                      "run_started_at": candidate["run_started_at"],
+                      "anchor_raw": candidate["anchor_raw"],
+                      "protected": candidate["protected"],
+                  }
+                  digest.update(
+                      (json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+                  )
+              return digest.hexdigest()
+
+
+          def collect_candidates(client, repo, token, now, hold):
+              runs, run_total = list_pages(
+                  client,
+                  repo,
+                  token,
+                  API_ROOT + "/repos/%s/actions/runs?per_page=%d&page=%%d" % (repo, PAGE_SIZE),
+                  "workflow_runs",
+                  "run list",
+              )
+              groups = {}
+              for run in runs:
+                  if not isinstance(run, dict):
+                      die("run list contained a non-object")
+                  workflow_id = run.get("workflow_id")
+                  if isinstance(workflow_id, bool) or not isinstance(workflow_id, int):
+                      die("run workflow id was invalid")
+                  path = run.get("path")
+                  if not isinstance(path, str) or not path.startswith(".github/workflows/"):
+                      path = "workflow:%d" % workflow_id
+                  groups.setdefault((workflow_id, path), []).append(run)
+
+              candidates = []
+              skipped = Counter()
+              retained_samples = 0
+              current_id = os.environ.get("CURRENT_RUN_ID", "")
+              scanned = len(runs)
+              for (workflow_id, path), workflow_runs in groups.items():
+                  if is_cleanup_workflow(path, workflow_id):
+                      skipped["cleanup_workflow_self"] += len(workflow_runs)
+                      continue
+                  scheduled = []
+                  for run in workflow_runs:
+                      run_id = run.get("id")
+                      if isinstance(run_id, bool) or not isinstance(run_id, int):
+                          die("run id was invalid")
+                      if str(run_id) == current_id:
+                          skipped["current"] += 1
+                          continue
+                      if run.get("status") != "completed":
+                          skipped["not_completed"] += 1
+                          continue
+                      anchor = terminal_time(run, now)
+                      if anchor is None or not workflow_path(path):
+                          skipped["missing_time"] += 1
+                          continue
+                      run_attempt = run.get("run_attempt")
+                      if (
+                          isinstance(run_attempt, bool)
+                          or not isinstance(run_attempt, int)
+                          or run_attempt < 1
+                      ):
+                          die("run attempt was invalid")
+                      scheduled.append((anchor, run))
+
+                  scheduled.sort(key=lambda item: (item[0], item[1]["id"]), reverse=True)
+                  success_kept = 0
+                  failure_kept = 0
+                  keep_ids = set()
+                  latest_success = None
+                  latest_failure = None
+                  for _anchor, run in scheduled:
+                      group = conclusion_group(run)
+                      if group == "success":
+                          if latest_success is None:
+                              latest_success = run["id"]
+                          if success_kept < KEEP_SUCCESS:
+                              keep_ids.add(run["id"])
+                              success_kept += 1
+                      elif group == "failure":
+                          if latest_failure is None:
+                              latest_failure = run["id"]
+                          if failure_kept < KEEP_FAILURE:
+                              keep_ids.add(run["id"])
+                              failure_kept += 1
+                  if is_protected(path):
+                      # 保护 workflow 无论年龄都必须保留最近一次成功与最近一次失败。
+                      if latest_success is not None:
+                          keep_ids.add(latest_success)
+                      if latest_failure is not None:
+                          keep_ids.add(latest_failure)
+                  retained_samples += len(keep_ids)
+
+                  for anchor, run in scheduled:
+                      if run["id"] in hold["run_ids"]:
+                          skipped["ops_hold"] += 1
+                          continue
+                      if run["id"] in keep_ids:
+                          skipped["sample_retention"] += 1
+                          continue
+                      if run["run_attempt"] != 1:
+                          skipped["multiple_attempts"] += 1
+                          continue
+                      if (run["id"], 1) not in hold["archive_fingerprints"]:
+                          # 整 run 也会删除日志。按原两天计龄前先确认该 attempt 已保全。
+                          skipped["archive_missing"] += 1
+                          continue
+                      if now - anchor < RETENTION:
+                          skipped["within_retention"] += 1
+                          continue
+                      if not rerun_window_closed(run.get("created_at"), run.get("run_started_at"), anchor, now):
+                          skipped["rerun_window_unverified"] += 1
+                          continue
+                      candidates.append({
+                          "id": run["id"],
+                          "workflow_id": workflow_id,
+                          "workflow": path,
+                          "conclusion": run.get("conclusion"),
+                          "run_attempt": run.get("run_attempt"),
+                          "created_at": run["created_at"],
+                          "run_started_at": run["run_started_at"],
+                          "anchor": anchor,
+                          "anchor_raw": run["updated_at"],
+                          "protected": is_protected(path),
+                      })
+              candidates.sort(key=lambda item: (item["anchor"], item["id"]))
+              return {
+                  "workflows": len(groups),
+                  "workflow_total": run_total,
+                  "scanned": scanned,
+                  "retained_samples": retained_samples,
+                  "runs": runs,
+                  "candidates": candidates,
+                  "skipped": skipped,
+              }
+
+
+          PY
+      - name: 准备日志预演与验签逻辑
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+
+
+          def cleanup_mode(event, action, apply, schedule_logs):
+              """手工日志动作独占；定时日志开关独立于原清理。"""
+              if event == "schedule":
+                  return True, schedule_logs
+              if event == "workflow_dispatch" and action in ("", "legacy", "logs_only"):
+                  return apply and action != "logs_only", apply and action == "logs_only"
+              die("unsupported cleanup trigger or action")
+
+
+          def config_id(value):
+              if not isinstance(value, str) or re.fullmatch(r"[1-9][0-9]{0,19}", value) is None:
+                  die("invalid cleanup id")
+              return int(value)
+
+
+          def positive_id(value):
+              return type(value) is int and value > 0
+
+
+          def load_hold(raw):
+              """Secret 仅提供附加保护和归档指纹核对，不能授予删除。"""
+              return parse_hold(strict_json(raw or "{}", "cleanup hold"), public=False)
+
+
+          def parse_hold(data, *, public):
+              keys = {"run_ids", "handoff_tags", "archives"}
+              if not isinstance(data, dict) or set(data) - keys or (public and set(data) != keys):
+                  die("invalid cleanup hold")
+              run_ids = data.get("run_ids", [])
+              tags = data.get("handoff_tags", [])
+              archives = data.get("archives", {})
+              if (
+                  not isinstance(run_ids, list) or not all(positive_id(value) for value in run_ids)
+                  or len(run_ids) != len(set(run_ids))
+              ):
+                  die("invalid held run ids")
+              if (
+                  not isinstance(tags, list)
+                  or not all(isinstance(tag, str) and TAG_RE.fullmatch(tag) for tag in tags)
+                  or len(tags) != len(set(tags))
+              ):
+                  die("invalid held handoff tags")
+              if not isinstance(archives, dict):
+                  die("invalid archives configuration")
+              archives_by_attempt = {}
+              entry_keys = {"attempt"} if public else {"attempt", "sha256"}
+              for key, entry in archives.items():
+                  if (
+                      not isinstance(entry, dict)
+                      or set(entry) != entry_keys
+                      or not positive_id(entry["attempt"])
+                      or public and entry["attempt"] != 1
+                      or not public and (
+                          not isinstance(entry["sha256"], str)
+                          or SHA256_RE.fullmatch(entry["sha256"]) is None
+                      )
+                  ):
+                      die("invalid archived attempt")
+                  fingerprint = None if public else hashlib.sha256(entry["sha256"].encode()).hexdigest()
+                  archives_by_attempt[(config_id(key), entry["attempt"])] = fingerprint
+              return {
+                  "run_ids": set(run_ids),
+                  "handoff_tags": set(tags),
+                  "archives": archives_by_attempt,
+              }
+
+
+          def effective_hold(live, extra):
+              if live is None:
+                  live = {"run_ids": set(), "handoff_tags": set(), "archives": {}}
+              archives = {key: extra["archives"][key] for key in live["archives"] if key in extra["archives"]}
+              runs = live["run_ids"] | extra["run_ids"]
+              tags = live["handoff_tags"] | extra["handoff_tags"]
+              frozen = {"run_ids": sorted(runs), "handoff_tags": sorted(tags),
+                        "archives": [[*key, value] for key, value in sorted(archives.items())]}
+              return {"run_ids": runs, "handoff_tags": tags, "archive_fingerprints": archives,
+                      "digest": hashlib.sha256(plan_bytes(frozen)).hexdigest()}
+
+
+          def trusted_repository(run, repository_id):
+              repository = run.get("repository")
+              return (
+                  isinstance(repository, dict)
+                  and repository.get("id") == repository_id
+                  and repository.get("full_name") == REPOSITORY
+              )
+
+
+          def workflow_path(path):
+              return isinstance(path, str) and re.fullmatch(
+                  r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", path
+              ) is not None
+
+
+          def select_logs(runs, whole_run_ids, hold, now, current_id):
+              """保护诊断样例，仅清理归档完毕且重跑窗口已关闭的单次 run 日志。"""
+              cutoff = now - LOGS_RETENTION
+              eligible = []
+              protected = set(hold["run_ids"])
+              samples = {}
+              for run in runs:
+                  if is_cleanup_workflow(run.get("path"), run.get("workflow_id")):
+                      protected.add(run["id"])
+                  ended = terminal_time(run, now)
+                  if (
+                      run["id"] == current_id
+                      or not workflow_path(run.get("path"))
+                      or not positive_id(run.get("run_attempt"))
+                      or ended is None
+                  ):
+                      continue
+                  group = conclusion_group(run)
+                  if group in ("success", "failure"):
+                      key = (run["workflow_id"], run["path"], group)
+                      ranked = (ended, run["id"])
+                      if key not in samples or ranked > samples[key]:
+                          samples[key] = ranked
+                  if ended <= cutoff and run["id"] not in whole_run_ids:
+                      eligible.append((ended, run["id"], run))
+              protected.update(run_id for _, run_id in samples.values())
+              candidates = []
+              archives_missing = 0
+              rerun_window_unverified = 0
+              for ended, run_id, run in sorted(eligible):
+                  if run_id in protected:
+                      continue
+                  attempt = run["run_attempt"]
+                  archived = hold["archive_fingerprints"].get((run_id, attempt))
+                  if attempt != 1 or archived is None:
+                      archives_missing += 1
+                      continue
+                  if not rerun_window_closed(run.get("created_at"), run.get("run_started_at"), ended, now):
+                      rerun_window_unverified += 1
+                      continue
+                  candidates.append({
+                      "run_id": run_id,
+                      "run_attempt": attempt,
+                      "workflow_id": run["workflow_id"],
+                      "path": run["path"],
+                      "created_at": run["created_at"],
+                      "run_started_at": run["run_started_at"],
+                      "ended_at": run["updated_at"],
+                      "conclusion": run["conclusion"],
+                      # 公开仓的 artifact 只公开比对指纹，保全文件及其 SHA 留在受控处。
+                      "archive_fingerprint": archived,
+                      "action": "logs_only",
+                  })
+              # 只用仍可读的终态保护样例作权限对照。优先较新的诊断样例。
+              guards = [
+                  run_id for _, run_id in sorted(set(samples.values()), reverse=True)
+                  if run_id not in whole_run_ids
+              ]
+              return {
+                  "candidates": candidates,
+                  "protected_ids": protected,
+                  "guards": guards,
+                  "archives_missing": archives_missing,
+                  "rerun_window_unverified": rerun_window_unverified,
+              }
+
+
+          def plan_bytes(plan):
+              return (json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+          def read_object(client, token, path, label):
+              status, _, body = client.request("GET", API_ROOT + path, token)
+              if status != 200:
+                  die("%s failed with status %s" % (label, status))
+              data = json_value(body, label)
+              if not isinstance(data, dict):
+                  die("%s did not return an object" % label)
+              return data
+
+
+          def run_url(run_id):
+              return API_ROOT + "/repos/%s/actions/runs/%d" % (REPOSITORY, run_id)
+
+
+          def read_logs(client, token, run_id):
+              status, headers, _ = client.request("GET", run_url(run_id) + "/logs", token)
+              if status == 302 and not header(headers, "Location"):
+                  return 0
+              return status
+
+
+          def permission_witness(client, token, guards):
+              """在同一次执行中用一个独立的保护样例校验日志读取权限。"""
+              for run_id in guards[:GUARD_CAP]:
+                  status = read_logs(client, token, run_id)
+                  if status == 302:
+                      return run_id
+                  if status not in (404, 410):
+                      die("protected log witness status %s" % status)
+              return None
+
+
+          def verified_workflow_id(client, token):
+              workflow = read_object(
+                  client, token, "/repos/%s/actions/workflows/%s" % (REPOSITORY, WORKFLOW_FILE),
+                  "cleanup workflow identity",
+              )
+              if (
+                  workflow.get("path") != WORKFLOW_PATH or not positive_id(workflow.get("id"))
+                  or workflow["id"] == LEGACY_WORKFLOW_ID
+              ):
+                  die("cleanup workflow identity mismatch")
+              return workflow["id"]
+
+
+          def verify_issuer(run, scope, workflow_id, run_id, event):
+              head = run.get("head_repository")
+              if (
+                  run.get("id") != run_id
+                  or not trusted_repository(run, scope["repository_id"])
+                  or not isinstance(head, dict)
+                  or head.get("id") != scope["repository_id"]
+                  or workflow_id == LEGACY_WORKFLOW_ID
+                  or run.get("workflow_id") != workflow_id
+                  or run.get("path") != WORKFLOW_PATH
+                  or run.get("head_branch") != "main"
+                  or run.get("head_sha") != scope["workflow_sha"]
+                  or run.get("event") != event
+                  or not positive_id(run.get("run_attempt"))
+              ):
+                  die("logs plan issuer did not match the current trusted workflow")
+
+
+          def make_plan(client, token, scope, result, source, now, hold_digest, target=None, control_head="",
+                        *, apply_rest=0, apply_graphql=0):
+              candidates = result["candidates"]
+              guard_reads = min(len(result["guards"]), GUARD_CAP)
+              if target is not None:
+                  candidates = [candidate for candidate in candidates if candidate["run_id"] == target]
+              elif source["event"] == "schedule" and len(candidates) > 1:
+                  # 固定块逐轮轮换，每次遍历后块内起点前移一位。实时配额只限制扫描距离。
+                  stride = SCHEDULE_SCAN_BLOCK
+                  windows = (len(candidates) + stride - 1) // stride
+                  cycle, window = divmod(int(now.timestamp()) // (6 * 3600), windows)
+                  start = window * stride
+                  offset = start + cycle % min(stride, len(candidates) - start)
+                  candidates = candidates[offset:] + candidates[:offset]
+              ready = []
+              missing = 0
+              vanished = 0
+              examined = 0
+              for candidate in candidates:
+                  if len(ready) == MAX_DELETE or examined == PROBE_CAP:
+                      break
+                  if isinstance(client, BudgetedApi):
+                      # 预留缺日志时的第二次读和整轮权限见证，再为后续执行留额度。
+                      rest = 2 + guard_reads
+                      can_probe = (
+                          client.can_apply(rest + apply_rest, apply_graphql)
+                          if apply_graphql else client.can_read(rest)
+                      )
+                      if not can_probe:
+                          break
+                  examined += 1
+                  status = read_logs(client, token, candidate["run_id"])
+                  if status == 302:
+                      ready.append(candidate)
+                  elif status in (404, 410):
+                      run_status, run = read_run(client, token, candidate["run_id"])
+                      if run_status in (404, 410):
+                          vanished += 1
+                      elif run_status == 200 and matches_run(run, candidate, scope, now):
+                          missing += 1
+                      elif run_status != 200:
+                          die("logs plan run probe failed with status %s" % run_status)
+                  else:
+                      die("logs plan probe failed with status %s" % status)
+              if (missing or vanished) and permission_witness(client, token, result["guards"]) is None:
+                  die("cannot distinguish missing logs from missing permissions")
+              return {
+                  "schema": PLAN_SCHEMA,
+                  "repository": REPOSITORY,
+                  "repository_id": scope["repository_id"],
+                  "workflow_sha": scope["workflow_sha"],
+                  "workflow_id": source["workflow_id"],
+                  "issued_by_run_id": source["id"],
+                  "issued_by_run_attempt": source["run_attempt"],
+                  "event": source["event"],
+                  "cutoff": now.isoformat().replace("+00:00", "Z"),
+                  "target_run_id": target,
+                  "protected_count": len(result["protected_ids"]),
+                  "protection_digest": hold_digest,
+                  "control_head": control_head,
+                  "guards": result["guards"],
+                  "before_plan_missing": missing,
+                  "before_plan_run_missing": vanished,
+                  "archives_missing": result["archives_missing"],
+                  "rerun_window_unverified": result["rerun_window_unverified"],
+                  "deferred": len(candidates) - examined,
+                  "candidates": ready,
+              }
+
+
+          def artifact_name(attempt):
+              return "%s-%d" % (PLAN_ARTIFACT, attempt)
+
+
+          def download_frozen_plan(client, token, scope, run_id, artifact_id):
+              workflow_id = verified_workflow_id(client, token)
+              source = read_object(
+                  client, token, "/repos/%s/actions/runs/%d" % (REPOSITORY, run_id), "preview run",
+              )
+              verify_issuer(source, scope, workflow_id, run_id, "workflow_dispatch")
+              if source.get("status") != "completed" or source.get("conclusion") != "success":
+                  die("logs preview did not complete successfully")
+              endpoint = "/repos/%s/actions/artifacts/%d" % (REPOSITORY, artifact_id)
+              item = read_object(client, token, endpoint, "logs plan artifact")
+              origin = item.get("workflow_run")
+              size = item.get("size_in_bytes")
+              if (
+                  item.get("id") != artifact_id
+                  or item.get("name") != artifact_name(source["run_attempt"])
+                  or item.get("expired") is not False
+                  or not positive_id(size)
+                  or size > MAX_PLAN_BYTES
+                  or not isinstance(origin, dict)
+                  or origin.get("id") != run_id
+                  or origin.get("repository_id") != scope["repository_id"]
+                  or origin.get("head_repository_id") != scope["repository_id"]
+                  or origin.get("head_sha") != scope["workflow_sha"]
+              ):
+                  die("logs plan artifact provenance mismatch")
+              status, headers, _ = client.request("GET", API_ROOT + endpoint + "/zip", token)
+              if status != 302:
+                  die("logs plan archive returned status %s" % status)
+              archive = client.read_artifact(header(headers, "Location"))
+              try:
+                  with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+                      files = bundle.infolist()
+                      if (
+                          len(files) != 1
+                          or files[0].filename != PLAN_FILENAME
+                          or files[0].file_size > MAX_PLAN_BYTES
+                      ):
+                          die("logs plan archive structure mismatch")
+                      return bundle.read(files[0]), source
+              except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError):
+                  die("invalid logs plan archive")
+
+
+          def verify_plan(raw, digest, scope, source, target, now):
+              if SHA256_RE.fullmatch(digest) is None or hashlib.sha256(raw).hexdigest() != digest:
+                  die("logs plan digest mismatch")
+              plan = json_value(raw, "logs plan")
+              if not isinstance(plan, dict) or plan_bytes(plan) != raw:
+                  die("logs plan is not canonical")
+              cutoff = parse_time(plan.get("cutoff"))
+              candidates = plan.get("candidates")
+              if (
+                  len(raw) > MAX_PLAN_BYTES
+                  or plan.get("schema") != PLAN_SCHEMA
+                  or plan.get("repository") != REPOSITORY
+                  or plan.get("repository_id") != scope["repository_id"]
+                  or plan.get("workflow_sha") != scope["workflow_sha"]
+                  or plan.get("workflow_id") != source["workflow_id"]
+                  or plan.get("issued_by_run_id") != source["id"]
+                  or plan.get("issued_by_run_attempt") != source["run_attempt"]
+                  or plan.get("event") != source["event"]
+                  or plan.get("target_run_id") != target
+                  or cutoff is None
+                  or not now - LOGS_RETENTION <= cutoff <= now
+                  or type(plan.get("protected_count")) is not int
+                  or plan["protected_count"] < 0
+                  or not isinstance(plan.get("protection_digest"), str)
+                  or SHA256_RE.fullmatch(plan["protection_digest"]) is None
+                  or not isinstance(plan.get("control_head"), str)
+                  or plan["control_head"] and SHA1_RE.fullmatch(plan["control_head"]) is None
+                  or not isinstance(plan.get("guards"), list)
+                  or not all(positive_id(item) for item in plan["guards"])
+                  or type(plan.get("deferred")) is not int
+                  or plan["deferred"] < 0
+                      or type(plan.get("rerun_window_unverified")) is not int
+                      or plan["rerun_window_unverified"] < 0
+                  or not isinstance(candidates, list)
+                  or len(candidates) > MAX_DELETE
+                  or not all(valid_plan_candidate(item, cutoff) for item in candidates)
+                  or len({item["run_id"] for item in candidates}) != len(candidates)
+                  or target is not None and (
+                      len(candidates) != 1 or candidates[0]["run_id"] != target
+                  )
+              ):
+                  die("logs plan identity, age, or target mismatch")
+              return plan, cutoff
+
+
+          def valid_plan_candidate(item, cutoff):
+              return (
+                  isinstance(item, dict)
+                  and all(positive_id(item.get(key)) for key in ("run_id", "run_attempt", "workflow_id"))
+                  and item["run_attempt"] == 1
+                  and workflow_path(item.get("path"))
+                  and not is_cleanup_workflow(item["path"], item["workflow_id"])
+                  and rerun_window_closed(item.get("created_at"), item.get("run_started_at"),
+                                          parse_time(item.get("ended_at")), cutoff)
+                  and isinstance(item.get("conclusion"), str)
+                  and isinstance(item.get("archive_fingerprint"), str)
+                  and SHA256_RE.fullmatch(item["archive_fingerprint"]) is not None
+                  and item.get("action") == "logs_only"
+              )
+          PY
+      - name: 准备持久删除控制
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+
+
+          # 管理员在独立分支提交文件，限制写入主体，并禁止强推和删除。本任务不创建分支。
+          # 解除暂停前须对齐原目标、DELETE 回执及同身份保护样例，再由管理员手工提交。
+          # 正常初值见定向测试 control_document。先以 paused 初始化并验证权限。
+          # 延长有效期、改变保护或解除暂停须提交新版本并重新预演。
+          CONTROL_BRANCH = "cleanup-control"
+          CONTROL_FILE = "cleanup-control.json"
+          CONTROL_SCHEMA = "bundle-depot.cleanup-control.v1"
+          CONTROL_MAX_BYTES = 64 * 1024
+          CONTROL_MAX_TTL = timedelta(days=7)
+          CONTROL_QUERY = """
+            query ReadCleanupControl {
+              repository(owner: "isprocess", name: "bundle-depot") {
+                nameWithOwner
+                databaseId
+                ref(qualifiedName: "refs/heads/cleanup-control") {
+                  name
+                  prefix
+                  target {
+                    __typename
+                    oid
+                    ... on Commit {
+                      file(path: "cleanup-control.json") {
+                        name
+                        type
+                        mode
+                        object { __typename ... on Blob { byteSize isBinary isTruncated text } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          """
+          CONTROL_COMMIT = """
+            mutation WriteCleanupControl($input: CreateCommitOnBranchInput!) {
+              createCommitOnBranch(input: $input) { commit { oid } ref { name prefix target { oid } } }
+            }
+          """
+
+
+          def strict_json(raw, label):
+              def unique(pairs):
+                  result = {}
+                  for key, value in pairs:
+                      if key in result:
+                          raise ValueError
+                      result[key] = value
+                  return result
+
+              try:
+                  return json.loads(raw, object_pairs_hook=unique)
+              except (TypeError, ValueError, UnicodeError):
+                  die("invalid %s JSON" % label)
+
+
+          def parse_control(raw, repository_id):
+              document = strict_json(raw, "cleanup control")
+              keys = {"schema", "repository", "repository_id", "issued_at", "valid_until",
+                      "state", "policy", "hold", "inflight"}
+              if not isinstance(document, dict) or set(document) != keys or (
+                  document["schema"] != CONTROL_SCHEMA or document["repository"] != REPOSITORY
+                  or not positive_id(document["repository_id"]) or document["repository_id"] != repository_id
+                  or document["state"] not in ("ready", "paused", "inflight")
+              ):
+                  die("cleanup control scope or schema mismatch")
+              start, end = parse_time(document["issued_at"]), parse_time(document["valid_until"])
+              if start is None or end is None or not timedelta(0) < end - start <= CONTROL_MAX_TTL:
+                  die("invalid cleanup control validity window")
+              policy = document["policy"]
+              if not isinstance(policy, dict) or set(policy) != {"schedule_legacy", "schedule_logs"} or (
+                  any(type(value) is not bool for value in policy.values())
+              ):
+                  die("invalid cleanup control policy")
+              lock = document["inflight"]
+              if document["state"] != "inflight":
+                  if lock is not None:
+                      die("unexpected cleanup control inflight record")
+              elif not isinstance(lock, dict) or set(lock) != {
+                  "run_id", "run_attempt", "started_at", "action", "target"
+              } or not (
+                  positive_id(lock["run_id"]) and positive_id(lock["run_attempt"])
+                  and parse_time(lock["started_at"]) is not None
+                  and start <= parse_time(lock["started_at"]) < end
+                  and valid_action_target(lock["action"], lock["target"])
+              ):
+                  die("invalid cleanup control inflight record")
+              return document, parse_hold(document["hold"], public=True)
+
+
+          def valid_action_target(action, target):
+              if action in ("run", "logs_only"):
+                  return isinstance(target, dict) and set(target) == {"run_id", "run_attempt"} and (
+                      positive_id(target["run_id"]) and positive_id(target["run_attempt"])
+                      and target["run_attempt"] == 1
+                  )
+              if action not in ("handoff_release", "handoff_tag"):
+                  return False
+              keys = {"tag", "release_id"} if action == "handoff_release" else {"tag"}
+              return isinstance(target, dict) and set(target) == keys and (
+                  isinstance(target["tag"], str) and TAG_RE.fullmatch(target["tag"]) is not None
+                  and (action == "handoff_tag" or positive_id(target["release_id"]))
+              )
+
+
+          def current_window(document, now):
+              return parse_time(document["issued_at"]) <= now < parse_time(document["valid_until"])
+
+
+          def graphql_data(client, token, query, variables=None):
+              payload = {"query": query}
+              if variables is not None:
+                  payload["variables"] = variables
+              status, _, raw = client.request("POST", API_ROOT + "/graphql", token, payload)
+              if status != 200:
+                  die("cleanup control request failed with status %s" % status)
+              body = json_value(raw, "cleanup control GraphQL")
+              if not isinstance(body, dict) or body.get("errors") or not isinstance(body.get("data"), dict):
+                  # 不输出远端错误体，避免意外暴露认证或内部数据。
+                  die("cleanup control GraphQL rejected the request")
+              return body["data"]
+
+
+          def named_control_ref(ref):
+              return isinstance(ref, dict) and ref.get("name") == CONTROL_BRANCH and ref.get("prefix") == "refs/heads/"
+
+
+          def read_control(client, token, scope):
+              data = graphql_data(client, token, CONTROL_QUERY)
+              repo = data.get("repository")
+              if not isinstance(repo, dict) or repo.get("nameWithOwner") != REPOSITORY or (
+                  repo.get("databaseId") != scope["repository_id"]
+              ):
+                  die("cleanup control repository identity mismatch")
+              ref = repo.get("ref")
+              if ref is None:
+                  return None
+              target = ref.get("target") if named_control_ref(ref) else None
+              if not isinstance(target, dict) or target.get("__typename") != "Commit" or (
+                  not isinstance(target.get("oid"), str) or SHA1_RE.fullmatch(target["oid"]) is None
+              ):
+                  die("cleanup control branch identity mismatch")
+              entry = target.get("file")
+              blob = entry.get("object") if isinstance(entry, dict) else None
+              if not isinstance(blob, dict) or entry.get("name") != CONTROL_FILE or entry.get("type") != "blob" or (
+                  entry.get("mode") != 0o100644 or blob.get("__typename") != "Blob"
+                  or blob.get("isBinary") is not False
+                  or blob.get("isTruncated") is not False or not isinstance(blob.get("text"), str)
+                  or not positive_id(blob.get("byteSize")) or blob["byteSize"] > CONTROL_MAX_BYTES
+                  or blob["byteSize"] != len(blob["text"].encode("utf-8"))
+              ):
+                  die("cleanup control file missing, invalid or truncated")
+              document, hold = parse_control(blob["text"], scope["repository_id"])
+              return {"head": target["oid"], "document": document, "hold": hold}
+
+
+          class CleanupControl:
+              """CAS 失败或执行中断时，保留远端 inflight 供跨轮对账。"""
+              def __init__(self, client, token, scope, view, extra):
+                  self.client, self.token, self.scope, self.view = client, token, scope, view
+                  self.extra = extra
+
+              def writable(self, now):
+                  return (
+                      self.view is not None and self.view["document"]["state"] == "ready"
+                      and current_window(self.view["document"], now)
+                  )
+
+              def require_ready(self):
+                  if not self.writable(datetime.now(timezone.utc)):
+                      die("cleanup control missing, expired, paused or inflight")
+
+              def expect_current(self):
+                  latest = read_control(self.client, self.token, self.scope)
+                  if latest is None or latest["head"] != self.view["head"] or (
+                      latest["document"] != self.view["document"]
+                  ):
+                      die("cleanup control changed during this run")
+
+              def update(self, document):
+                  previous = self.view["head"]
+                  content = plan_bytes(document)
+                  if len(content) > CONTROL_MAX_BYTES:
+                      die("cleanup control update exceeds size bound")
+                  self.client.pace_write()
+                  data = graphql_data(self.client, self.token, CONTROL_COMMIT, {"input": {
+                      "branch": {"repositoryNameWithOwner": REPOSITORY, "branchName": CONTROL_BRANCH},
+                      "expectedHeadOid": previous,
+                      "message": {"headline": "ci:upate"},
+                      "fileChanges": {"additions": [{
+                          "path": CONTROL_FILE, "contents": base64.b64encode(content).decode("ascii"),
+                      }]},
+                  }})
+                  result = data.get("createCommitOnBranch")
+                  commit = result.get("commit") if isinstance(result, dict) else None
+                  ref = result.get("ref") if isinstance(result, dict) else None
+                  head = commit.get("oid") if isinstance(commit, dict) else None
+                  target = ref.get("target") if named_control_ref(ref) else None
+                  if (
+                  not isinstance(head, str) or SHA1_RE.fullmatch(head) is None or head == previous
+                      or not isinstance(target, dict) or target.get("oid") != head
+                  ):
+                      die("cleanup control CAS acknowledgement is uncertain")
+                  self.view = {"head": head, "document": document, "hold": parse_hold(document["hold"], public=True)}
+
+              def acquire(self, action, target, budget, rest):
+                  self.require_ready()
+                  if budget.remaining == 0 or not self.client.can_apply(rest, CONTROL_WRITE_GRAPHQL):
+                      return False
+                  self.expect_current()
+                  hold = effective_hold(self.view["hold"], self.extra)
+                  if target.get("run_id") in hold["run_ids"] or target.get("tag") in hold["handoff_tags"]:
+                      die("cleanup target is protected")
+                  if not valid_action_target(action, target):
+                      die("invalid cleanup control target")
+                  if action in ("run", "logs_only") and (target["run_id"], 1) not in hold["archive_fingerprints"]:
+                      die("cleanup log archive protection is unverified")
+                  now = datetime.now(timezone.utc)
+                  if not self.writable(now):
+                      die("cleanup control expired before marking inflight")
+                  # 控制分支重读后若 GraphQL 额度变化，仍须保留剩余 CAS 与回读请求。
+                  if not self.client.can_apply(rest, CONTROL_WRITE_GRAPHQL - 1):
+                      return False
+                  self.update({**self.view["document"], "state": "inflight", "inflight": {
+                      "run_id": self.scope["run_id"], "run_attempt": self.scope["run_attempt"],
+                      "started_at": utc_string(now), "action": action, "target": target,
+                  }})
+                  return True
+
+              def authorize_delete(self, *, rest):
+                  """最终控制读回后，核对 DELETE、结果回读及解除 inflight 的剩余额度。"""
+                  if self.view is None or self.view["document"]["state"] != "inflight":
+                      die("cleanup DELETE has no persisted intent")
+                  self.client.pace_write()
+                  self.expect_current()
+                  if not current_window(self.view["document"], datetime.now(timezone.utc)):
+                      die("cleanup control expired before DELETE")
+                  if not self.client.can_apply(rest, 2):
+                      die("cleanup readback budget changed before DELETE; inflight remains")
+
+              def clear(self, *, completed=False):
+                  """只在确认未发出 DELETE 或已完整回读时调用。"""
+                  document = self.view["document"]
+                  current = document["inflight"]
+                  if document["state"] != "inflight" or not isinstance(current, dict):
+                      die("cleanup outcome has no persisted intent")
+                  hold = document["hold"]
+                  if completed and current["action"] in ("run", "logs_only"):
+                      # 清除已对账归档的资格，后续扫描无需反复探测同一条已删日志。
+                      run_key = str(current["target"]["run_id"])
+                      hold = {**hold, "archives": {key: value for key, value in hold["archives"].items() if key != run_key}}
+                  self.update({**document, "hold": hold, "state": "ready", "inflight": None})
+                  self.expect_current()
+
+              def verify_paused_write_access(self):
+                  if self.view is None or self.view["document"]["state"] != "paused":
+                      die("cleanup control permission check requires a paused branch")
+                  if not self.client.can_apply(0, 3):
+                      die("cleanup control permission check has insufficient API budget")
+                  self.expect_current()
+                  document = self.view["document"]
+                  now = datetime.now(timezone.utc)
+                  if not current_window(document, now):
+                      die("cleanup control permission check requires a current validity window")
+                  # 仅刷新时间，保留原截止、paused 和完整 hold，不授予删除。
+                  self.update({**document, "issued_at": utc_string(now)})
+                  self.expect_current()
+
+
+          class DeleteBudget:
+              def __init__(self, remaining=MAX_DELETE):
+                  self.remaining = remaining
+
+              def delete(self, client, url, token):
+                  if self.remaining <= 0:
+                      die("cleanup DELETE budget exhausted")
+                  self.remaining -= 1
+                  status, _, _ = client.request("DELETE", url, token)
+                  return status
+
+
+          def utc_string(moment):
+              return moment.isoformat().replace("+00:00", "Z")
+          PY
+      - name: 准备日志执行与回读逻辑
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+
+
+          def read_run(client, token, run_id):
+              """对 run 实读统一区分非成功状态与非对象响应。"""
+              status, _, body = client.request("GET", run_url(run_id), token)
+              if status != 200:
+                  return status, None
+              data = json_value(body, "run recheck")
+              if not isinstance(data, dict):
+                  die("run recheck did not return an object")
+              return status, data
+
+
+          def matches_run(run, candidate, scope, now):
+              return (
+                  trusted_repository(run, scope["repository_id"])
+                  and run.get("id") == candidate["run_id"]
+                  and run.get("workflow_id") == candidate["workflow_id"]
+                  and run.get("path") == candidate["path"]
+                  and not is_cleanup_workflow(candidate["path"], candidate["workflow_id"])
+                  and positive_id(run.get("run_attempt"))
+                  and run["run_attempt"] == candidate["run_attempt"] == 1
+                  and run.get("status") == "completed"
+                  and run.get("conclusion") == candidate["conclusion"]
+                  and run.get("created_at") == candidate["created_at"]
+                  and run.get("run_started_at") == candidate["run_started_at"]
+                  and run.get("updated_at") == candidate["ended_at"]
+                  and rerun_window_closed(run["created_at"], run["run_started_at"], terminal_time(run, now), now)
+              )
+
+
+          def status_reason(status):
+              return {
+                  0: "transport_unknown", 401: "permission_denied", 403: "permission_or_limit",
+                  404: "missing_unconfirmed", 410: "missing_unconfirmed", 429: "rate_limited",
+              }.get(status, "http_%s" % status)
+
+
+          def delete_frozen_logs(client, token, plan, result, scope, budget, control=None):
+              """逐条回读和核销预算，遇竞态或未知结果停止本轮剩余写入。"""
+              if isinstance(budget, int):
+                  budget = DeleteBudget(budget)
+              current = {candidate["run_id"]: candidate for candidate in result["candidates"]}
+              guards = [run_id for run_id in plan["guards"] if run_id in result["protected_ids"]]
+              stats = Counter()
+              remaining = len(plan["candidates"]) + plan["deferred"]
+              for candidate in plan["candidates"]:
+                  if budget.remaining == 0:
+                      break
+                  run_id = candidate["run_id"]
+                  if current.get(run_id) != candidate:
+                      stats["changed_or_protected"] += 1
+                      remaining -= 1
+                      continue
+                  if isinstance(client, BudgetedApi) and not client.can_read(
+                      LOG_TARGET_PRECHECK_REST + min(len(guards), GUARD_CAP)
+                  ):
+                      stats["request_budget_deferred"] += 1
+                      break
+                  status, run = read_run(client, token, run_id)
+                  if status != 200:
+                      if status in (404, 410) and permission_witness(client, token, guards) is not None:
+                          stats["run_missing"] += 1
+                          remaining -= 1
+                          continue
+                      stats[status_reason(status)] += 1
+                      stats["stopped"] = 1
+                      break
+                  if not trusted_repository(run, scope["repository_id"]):
+                      die("cross-repository run recheck")
+                  if not matches_run(run, candidate, scope, datetime.now(timezone.utc)):
+                      stats["changed_or_protected"] += 1
+                      remaining -= 1
+                      continue
+                  before = read_logs(client, token, run_id)
+                  if before not in (302, 404, 410):
+                      stats[status_reason(before)] += 1
+                      stats["stopped"] = 1
+                      break
+                  witness = permission_witness(client, token, guards)
+                  if witness is None:
+                      stats["witness_unavailable"] += 1
+                      stats["stopped"] = 1
+                      break
+                  if before != 302:
+                      stats["already_missing"] += 1
+                      remaining -= 1
+                      continue
+                  if control is None:
+                      die("cleanup control is required for a log DELETE")
+                  target = {"run_id": run_id, "run_attempt": candidate["run_attempt"]}
+                  if not control.acquire("logs_only", target, budget, rest=LOG_DELETE_REST):
+                      stats["request_budget_deferred"] += 1
+                      break
+                  # 持久化意图后再次读取目标，复核冻结状态和已经关闭的首次重跑窗口。
+                  status, run = read_run(client, token, run_id)
+                  if status != 200:
+                      stats[status_reason(status)] += 1
+                      stats["stopped"] = 1
+                      break
+                  if not trusted_repository(run, scope["repository_id"]):
+                      die("cross-repository run recheck")
+                  if not matches_run(run, candidate, scope, datetime.now(timezone.utc)):
+                      control.clear()
+                      stats["changed_or_protected"] += 1
+                      remaining -= 1
+                      continue
+                  control.authorize_delete(rest=LOG_DELETE_REST - 1)
+                  stats["delete_requests"] += 1
+                  deleted = budget.delete(client, run_url(run_id) + "/logs", token)
+                  status, run = read_run(client, token, run_id)
+                  if status == 200 and not matches_run(run, candidate, scope, datetime.now(timezone.utc)):
+                      summary("Actions 日志竞态", run_id=run_id, attempt=candidate["run_attempt"],
+                              delete_status=deleted, run_status=status)
+                      stats["rerun_or_state_race"] += 1
+                      stats["stopped"] = 1
+                      break
+                  after = read_logs(client, token, run_id)
+                  witness_status = read_logs(client, token, witness)
+                  final_status, final_run = read_run(client, token, run_id)
+                  summary("Actions 日志回读", run_id=run_id, attempt=candidate["run_attempt"],
+                          before_logs=before, delete=deleted, after_run=status,
+                          after_logs=after, control_run_id=witness, control_logs=witness_status,
+                          final_run=final_status)
+                  if final_status == 200 and not matches_run(final_run, candidate, scope, datetime.now(timezone.utc)):
+                      stats["rerun_or_state_race"] += 1
+                      stats["stopped"] = 1
+                      break
+                  if final_status != 200:
+                      stats["delete_result_unverified"] += 1
+                      stats["readback_unverified"] += 1
+                      stats["stopped"] = 1
+                      break
+                  if deleted == 204 and status == 200 and after in (404, 410) and witness_status == 302:
+                      control.clear(completed=True)
+                      stats["verified_deleted"] += 1
+                      remaining -= 1
+                      continue
+                  stats["delete_result_unverified"] += 1
+                  if status in (404, 410):
+                      stats["run_missing_after"] += 1
+                  if deleted != 204:
+                      stats[status_reason(deleted)] += 1
+                  if status != 200 or after not in (404, 410) or witness_status != 302:
+                      stats["readback_unverified"] += 1
+                  stats["stopped"] = 1
+                  break
+              stats["remaining"] = remaining
+              return stats
+
+
+          def matches_whole_run(run, candidate, scope, now):
+              return matches_run(run, {
+                  "run_id": candidate["id"], "workflow_id": candidate["workflow_id"],
+                  "path": candidate["workflow"], "run_attempt": candidate["run_attempt"],
+                  "conclusion": candidate["conclusion"], "ended_at": candidate["anchor_raw"],
+                  "created_at": candidate["created_at"], "run_started_at": candidate["run_started_at"],
+              }, scope, now)
+
+
+          def whole_run_witness(client, token, guards, scope):
+              for run_id in guards[:GUARD_CAP]:
+                  status, run = read_run(client, token, run_id)
+                  if status == 200 and trusted_repository(run, scope["repository_id"]) and run.get("id") == run_id:
+                      return run_id
+                  if status not in (404, 410):
+                      die("protected run witness unavailable")
+              return None
+
+
+          def delete_candidates(client, token, candidates, apply, scope, guards, budget, control):
+              batch = candidates[:MAX_DELETE]
+              stats = Counter(planned=len(batch))
+              for candidate in batch:
+                  run_id = candidate["id"]
+                  if not apply:
+                      print("planned_run_removal id=%d workflow=%s" % (run_id, candidate["workflow"]))
+                      continue
+                  if budget.remaining == 0:
+                      break
+                  if not client.can_read(1 + min(len(guards), GUARD_CAP)):
+                      stats["request_budget_deferred"] += 1
+                      break
+                  status, before = read_run(client, token, run_id)
+                  witness = whole_run_witness(client, token, guards, scope)
+                  if witness is None:
+                      die("a protected run witness is required before whole run DELETE")
+                  if status in (404, 410):
+                      stats["absent"] += 1
+                      continue
+                  if status != 200 or not trusted_repository(before, scope["repository_id"]):
+                      die("whole run precheck could not establish target identity")
+                  if not matches_whole_run(before, candidate, scope, datetime.now(timezone.utc)):
+                      stats["changed"] += 1
+                      continue
+                  target = {"run_id": run_id, "run_attempt": candidate["run_attempt"]}
+                  if not control.acquire("run", target, budget, rest=4):
+                      stats["request_budget_deferred"] += 1
+                      break
+                  status, current = read_run(client, token, run_id)
+                  if status != 200:
+                      die("whole run recheck failed; inflight remains")
+                  if not trusted_repository(current, scope["repository_id"]):
+                      die("whole run recheck returned another repository; inflight remains")
+                  if not matches_whole_run(current, candidate, scope, datetime.now(timezone.utc)):
+                      control.clear()
+                      stats["changed"] += 1
+                      continue
+                  # DELETE 后分别回读目标和保护见证。
+                  control.authorize_delete(rest=3)
+                  deleted = budget.delete(client, run_url(run_id), token)
+                  after, _ = read_run(client, token, run_id)
+                  guard = whole_run_witness(client, token, [witness], scope)
+                  summary("整 run 回读", run_id=run_id, delete=deleted, after_run=after,
+                          control_run_id=witness, control_present=guard == witness)
+                  if deleted != 204 or after not in (404, 410) or guard != witness:
+                      die("whole run DELETE readback is uncertain; inflight remains")
+                  control.clear(completed=True)
+                  stats["deleted"] += 1
+              processed = stats["deleted"] + stats["absent"] + stats["changed"] if apply else len(batch)
+              stats["remaining"] = len(candidates) - processed
+              return stats
+
+
+          PY
+      - name: 准备交接发布物执行与回读
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+
+
+          def handoff_url(suffix):
+              return API_ROOT + "/repos/" + REPOSITORY + suffix
+
+
+          def tag_ref(tag, method="GET"):
+              path = "/git/refs/" if method == "DELETE" else "/git/ref/"
+              return handoff_url(path + "tags/" + urllib.parse.quote(tag, safe=""))
+
+
+          def list_handoff_releases(client, token):
+              """用认证列表含草稿；同 tag 出现多个匹配对象时无法安全关联。"""
+              releases = {}
+              release_ids = set()
+              for page in range(1, HANDOFF_PAGE_CAP + 1):
+                  status, headers, raw = client.request("GET", handoff_url(
+                      "/releases?per_page=100&page=%d" % page), token)
+                  if status != 200:
+                      die("handoff release list failed")
+                  batch = json_value(raw, "handoff release list")
+                  if not isinstance(batch, list) or len(batch) > 100:
+                      die("invalid handoff release page")
+                  for release in batch:
+                      if not isinstance(release, dict) or not positive_id(release.get("id")) or (
+                          release["id"] in release_ids
+                      ):
+                          die("invalid or repeated handoff release id")
+                      release_ids.add(release["id"])
+                      tag = release.get("tag_name")
+                      if looks_like_handoff(release):
+                          if not isinstance(tag, str) or tag in releases:
+                              die("invalid or repeated handoff release tag")
+                          releases[tag] = release
+                  if len(batch) < 100:
+                      if 'rel="next"' in header(headers, "Link"):
+                          die("incomplete handoff release list")
+                      return releases
+              die("handoff release list exceeded page cap")
+
+
+          def collect_handoffs(client, token, now, held_tags):
+              """完整枚举后才组装删单，禁止未知的匹配发布物进入 apply。"""
+              releases = list_handoff_releases(client, token)
+              status, headers, raw = client.request(
+                  "GET", handoff_url("/git/matching-refs/tags/handoff-"), token)
+              if status != 200 or 'rel="next"' in header(headers, "Link"):
+                  die("incomplete handoff tag list")
+              refs = json_value(raw, "handoff tag list")
+              if not isinstance(refs, list) or len(refs) > 2000:
+                  die("invalid handoff tag list")
+              tags = {}
+              for entry in refs:
+                  ref = entry.get("ref", "") if isinstance(entry, dict) else ""
+                  if not isinstance(ref, str) or not ref.startswith("refs/tags/handoff-"):
+                      die("unexpected handoff ref")
+                  tag = ref.removeprefix("refs/tags/")
+                  if tag in tags:
+                      die("repeated handoff ref")
+                  if tag in held_tags:
+                      continue
+                  tags[tag] = ref_identity(entry, tag)
+                  if tags[tag] is None or rid_time(tag) is None:
+                      die("unrecognized handoff ref")
+
+              candidates = []
+              for tag in sorted(releases.keys() | tags.keys()):
+                  if tag in held_tags:
+                      continue
+                  release = releases.get(tag)
+                  if release is not None:
+                      if not is_strict_release(release):
+                          die("unknown matching handoff release")
+                      if expired(age_anchor(release), now):
+                          candidates.append({"tag": tag, "release_id": release["id"],
+                                             "release_identity": release_identity(release),
+                                             "tag_identity": tags.get(tag)})
+                  elif expired(rid_time(tag), now):
+                      candidates.append({"tag": tag, "release_id": None, "release_identity": None,
+                                         "tag_identity": tags[tag]})
+              return candidates
+
+
+          def ref_identity(entry, tag):
+              if not isinstance(entry, dict) or entry.get("ref") != "refs/tags/" + tag:
+                  return None
+              target = entry.get("object")
+              if not isinstance(target, dict) or target.get("type") not in ("commit", "tag"):
+                  return None
+              sha = target.get("sha")
+              return sha if isinstance(sha, str) and SHA1_RE.fullmatch(sha) else None
+
+
+          def release_identity(release):
+              # 审核摘要只使用单个发布物指纹，避免公布包归档摘要或正文。
+              values = [release[key] for key in ("id", "tag_name", "body")]
+              values += [release.get(key) for key in ("draft", "prerelease", "created_at", "published_at")]
+              asset = release["assets"][0]
+              values += [asset.get(key) for key in ("id", "name", "size", "updated_at")]
+              return hashlib.sha256(plan_bytes(values)).hexdigest()
+
+
+          def read_handoff_release(client, token, tag):
+              # releases/tags 只返回已发布对象，空结果不能证明当前没有草稿。
+              release = list_handoff_releases(client, token).get(tag)
+              if release is None:
+                  return None
+              if not is_strict_release(release):
+                  die("handoff release recheck identity mismatch")
+              return release_identity(release)
+
+
+          def read_handoff_tag(client, token, tag):
+              status, _, raw = client.request("GET", tag_ref(tag), token)
+              if status in (404, 410):
+                  return None
+              if status != 200:
+                  die("handoff tag recheck failed")
+              identity = ref_identity(json_value(raw, "handoff tag recheck"), tag)
+              if identity is None:
+                  die("handoff tag recheck identity mismatch")
+              return identity
+
+
+          def delete_handoffs(client, token, candidates, apply, budget, control):
+              stats = Counter(planned=len(candidates))
+              # 前置复核和删除后的结果验证都要完整读取 release 列表，并核对 tag。
+              recheck_rest = HANDOFF_PAGE_CAP + 1
+              delete_rest = 1 + recheck_rest
+              for item in candidates:
+                  tag = item["tag"]
+                  if not apply:
+                      print("planned_handoff_removal tag=%s release=%s" % (tag, item["release_id"] is not None))
+                      continue
+                  if budget.remaining == 0:
+                      break
+                  if not client.can_read(recheck_rest):
+                      stats["request_budget_deferred"] += 1
+                      break
+                  tag_sha = item["tag_identity"]
+                  release_id = item["release_id"]
+                  current_tag = read_handoff_tag(client, token, tag)
+                  current_release = read_handoff_release(client, token, tag)
+                  if current_tag != tag_sha or current_release != item["release_identity"]:
+                      stats["changed"] += 1
+                      continue
+                  if release_id is not None:
+                      reserved = 2 if tag_sha else 1
+                      if budget.remaining < reserved or not control.acquire(
+                          "handoff_release", {"tag": tag, "release_id": release_id}, budget,
+                          rest=recheck_rest + delete_rest,
+                      ):
+                          break
+                      if read_handoff_release(client, token, tag) != current_release or (
+                          read_handoff_tag(client, token, tag) != tag_sha
+                      ):
+                          control.clear()
+                          stats["changed"] += 1
+                          continue
+                      control.authorize_delete(rest=delete_rest)
+                      deleted = budget.delete(client, handoff_url("/releases/%d" % release_id), token)
+                      if deleted != 204 or read_handoff_release(client, token, tag) is not None or (
+                          read_handoff_tag(client, token, tag) != tag_sha
+                      ):
+                          die("handoff release DELETE readback is uncertain; inflight remains")
+                      control.clear()
+                      stats["releases_deleted"] += 1
+                  elif tag_sha:
+                      # 保留原孤立 tag 宽限期。若同时发布了 release，保留该标签。
+                      time.sleep(60)
+                  if tag_sha is None:
+                      stats["processed"] += 1
+                      continue
+                  if not control.acquire("handoff_tag", {"tag": tag}, budget, rest=recheck_rest + delete_rest):
+                      break
+                  if read_handoff_release(client, token, tag) is not None or (
+                      read_handoff_tag(client, token, tag) != tag_sha
+                  ):
+                      control.clear()
+                      stats["changed"] += 1
+                      continue
+                  control.authorize_delete(rest=delete_rest)
+                  deleted = budget.delete(client, tag_ref(tag, method="DELETE"), token)
+                  if deleted != 204 or read_handoff_tag(client, token, tag) is not None or (
+                      read_handoff_release(client, token, tag) is not None
+                  ):
+                      die("handoff tag DELETE readback is uncertain; inflight remains")
+                  control.clear()
+                  stats["tags_deleted"] += 1
+                  stats["processed"] += 1
+              stats["remaining"] = len(candidates) - stats["processed"] - stats["changed"]
+              return stats
+          PY
+      - name: 准备预演与执行入口
+        run: |
+          set -euo pipefail
+          cat >> "$RUNNER_TEMP/cleanup-actions.py" <<'PY'
+
+
+          def summary(action, **values):
+              line = " ".join("%s=%s" % (key, value) for key, value in values.items())
+              print("%s %s" % (action, line))
+              target = os.environ.get("GITHUB_STEP_SUMMARY")
+              if target:
+                  with open(target, "a", encoding="utf-8") as report:
+                      report.write("### %s\n\n`%s`\n\n" % (action, line))
+
+
+          def outputs(**fields):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  for key, value in fields.items():
+                      output.write("%s=%s\n" % (key, value))
+
+
+          def legacy_action(client, token, result, apply, event, scope, budget, control, hold):
+              handoffs = collect_handoffs(client, token, datetime.now(timezone.utc), hold["handoff_tags"])
+              candidates = result["candidates"]
+              control_head = control.view["head"] if control.view is not None else ""
+              digest = hashlib.sha256(plan_bytes({
+                  "control_head": control_head, "protection": hold["digest"],
+                  "runs": candidate_digest(candidates), "handoffs": handoffs,
+              })).hexdigest()
+              expected = os.environ.get("CONFIRM_DIGEST", "").strip().lower()
+              if apply and event != "schedule" and (
+                  len(expected) != 64
+                  or any(ch not in "0123456789abcdef" for ch in expected)
+              ):
+                  die("apply requires confirm_digest from the immediately preceding dry-run")
+              if apply and event != "schedule" and digest != expected:
+                  die("candidate set changed since the reviewed dry-run; not deleting")
+              sys.stdout.write("candidate_digest sha256=%s\n" % digest)
+              guards = log_candidates(result, hold, datetime.now(timezone.utc), scope)["guards"]
+              handoff = delete_handoffs(client, token, handoffs, apply, budget, control)
+              summary("交接发布物清理", planned=handoff["planned"], releases_deleted=handoff["releases_deleted"],
+                      tags_deleted=handoff["tags_deleted"], remaining=handoff["remaining"])
+              outcome = delete_candidates(
+                  client, token, candidates, apply, scope, guards, budget, control,
+              )
+              for reason, count in sorted(result["skipped"].items()):
+                  sys.stdout.write("skip_reason reason=%s count=%d\n" % (reason, count))
+              sys.stdout.write(
+                  "actions_summary apply=%s workflows=%d workflow_total=%s scanned=%d "
+                  "retained_samples=%d candidates=%d planned=%d deleted=%d absent=%d "
+                  "remaining=%d budget_left=%d\n"
+                  % (
+                      str(apply).lower(),
+                      result["workflows"],
+                      result["workflow_total"],
+                      result["scanned"],
+                      result["retained_samples"],
+                      len(candidates),
+                      outcome["planned"],
+                      outcome["deleted"],
+                      outcome["absent"],
+                      outcome["remaining"],
+                      budget.remaining,
+                  )
+              )
+
+
+          def run_snapshot(client, token, scope, now, hold):
+              result = collect_candidates(client, REPOSITORY, token, now, hold)
+              if any(not trusted_repository(run, scope["repository_id"]) for run in result["runs"]):
+                  die("run list included a cross-repository candidate")
+              return result
+
+
+          def log_candidates(result, hold, now, scope):
+              return select_logs(
+                  result["runs"], {item["id"] for item in result["candidates"]},
+                  hold, now, scope["run_id"],
+              )
+
+
+          def require_current_issuer(client, token, scope, event):
+              status, source = read_run(client, token, scope["run_id"])
+              if status != 200:
+                  die("current cleanup run identity could not be read")
+              verify_issuer(source, scope, verified_workflow_id(client, token), scope["run_id"], event)
+              if source["run_attempt"] != scope["run_attempt"]:
+                  die("current cleanup run attempt changed")
+              return source
+
+
+          def log_apply_rest(result, guard_reads):
+              """按已完整读取的 run 数估算页数，另外为下一阶段列表增长预留一页。"""
+              pages = max(1, (result["workflow_total"] + PAGE_SIZE - 1) // PAGE_SIZE)
+              snapshot_reads = min(PAGE_CAP, pages + 1)
+              return ISSUER_REST + snapshot_reads + LOG_TARGET_PRECHECK_REST + guard_reads + LOG_DELETE_REST
+
+
+          def freeze_plan(client, token, scope, result, hold, path, now, event, target, apply, control_head):
+              source = require_current_issuer(client, token, scope, event)
+              logs = log_candidates(result, hold, now, scope)
+              needed_rest = log_apply_rest(result, min(len(logs["guards"]), GUARD_CAP))
+              apply_rest = 0
+              apply_graphql = 0
+              if apply and client.can_apply(needed_rest, LOG_APPLY_GRAPHQL):
+                  apply_rest = needed_rest
+                  apply_graphql = LOG_APPLY_GRAPHQL
+              elif apply:
+                  summary("Actions 日志执行", state="request_budget_deferred")
+              plan = make_plan(client, token, scope, logs, source, now, hold["digest"], target, control_head,
+                               apply_rest=apply_rest, apply_graphql=apply_graphql)
+              raw = plan_bytes(plan)
+              if len(raw) > MAX_PLAN_BYTES:
+                  die("logs plan exceeds size bound")
+              path.write_bytes(raw)
+              digest = hashlib.sha256(raw).hexdigest()
+              summary("Actions 日志预演", planned=len(plan["candidates"]),
+                      already_missing=plan["before_plan_missing"],
+                      run_missing=plan["before_plan_run_missing"],
+                      archives_missing=plan["archives_missing"], protected=plan["protected_count"],
+                      rerun_window_unverified=plan["rerun_window_unverified"],
+                      remaining=plan["deferred"], sha256=digest)
+              outputs(upload_plan="true", artifact_name=artifact_name(scope["run_attempt"]),
+                      plan_digest=digest, apply_logs=str(bool(apply_graphql and plan["candidates"])).lower())
+
+
+          def main():
+              repo = os.environ.get("GITHUB_REPOSITORY")
+              token = os.environ.get("GITHUB_TOKEN")
+              event = os.environ.get("EVENT_NAME", "")
+              action = os.environ.get("ACTION_INPUT", "")
+              apply = os.environ.get("APPLY_INPUT", "").lower() == "true"
+              control_check = os.environ.get("CONTROL_CHECK_INPUT", "").lower() == "true"
+              legacy_apply, logs_apply = cleanup_mode(
+                  event, action, apply,
+                  os.environ.get("SCHEDULE_LOGS_APPLY", "").strip().lower() == "true",
+              )
+              if not token or repo != REPOSITORY:
+                  die("cleanup requires repository identity and token")
+              scope = {
+                  "repository_id": config_id(os.environ.get("REPOSITORY_ID")),
+                  "run_id": config_id(os.environ.get("CURRENT_RUN_ID")),
+                  "run_attempt": config_id(os.environ.get("CURRENT_RUN_ATTEMPT")),
+                  "workflow_sha": os.environ.get("WORKFLOW_SHA", ""),
+              }
+              now = datetime.now(timezone.utc)
+              stage = sys.argv[1] if len(sys.argv) == 2 else ""
+              logs_enabled = action == "logs_only" or event == "schedule"
+              if (
+                  os.environ.get("WORKFLOW_REF") != "refs/heads/main"
+                  or SHA1_RE.fullmatch(scope["workflow_sha"]) is None
+              ):
+                  die("cleanup requires the main workflow")
+              path = Path(os.environ["RUNNER_TEMP"]) / PLAN_FILENAME
+              checkpoint = path.with_name("cleanup-budget.json")
+              target = config_id(os.environ.get("LOGS_TARGET_RUN_ID")) if action == "logs_only" else None
+
+              if stage == "plan" and target is not None and logs_apply and not control_check:
+                  outputs(apply_logs="true")
+                  return
+              if stage not in ("plan", "apply") or stage == "apply" and (not logs_enabled or not logs_apply):
+                  die("cleanup stage is disabled for this trigger")
+              extra = load_hold(os.environ.get("CLEANUP_HOLD"))
+              client = BudgetedApi(HttpClient())
+              view = read_control(client, token, scope)
+              control = CleanupControl(client, token, scope, view, extra)
+              writes_enabled = control.writable(now)
+              hold = effective_hold(view["hold"] if view else None, extra)
+              if control_check:
+                  if stage != "plan" or event != "workflow_dispatch" or apply or action not in ("", "legacy"):
+                      die("cleanup control permission check requires an independent manual preview")
+                  require_current_issuer(client, token, scope, event)
+                  witness = config_id(os.environ.get("CONTROL_CHECK_RUN_ID"))
+                  if witness not in hold["run_ids"]:
+                      die("cleanup control permission check requires a held run")
+                  status, run = read_run(client, token, witness)
+                  if (
+                      status != 200 or not trusted_repository(run, scope["repository_id"])
+                      or run.get("id") != witness or read_logs(client, token, witness) != 302
+                  ):
+                      die("cleanup control permission check cannot read protected logs")
+                  control.verify_paused_write_access()
+                  summary("清理控制权限验读", state="paused", control_run_id=witness, control_logs=302, delete_requests=0)
+                  return
+              if event == "schedule":
+                  policy = view["document"]["policy"] if view else {}
+                  legacy_apply = legacy_apply and policy.get("schedule_legacy", False)
+                  logs_apply = logs_apply and policy.get("schedule_logs", False)
+              if not writes_enabled:
+                  if stage == "apply" or (event == "workflow_dispatch" and apply):
+                      control.require_ready()
+                  summary("清理控制", writes="disabled", state=view["document"]["state"] if view else "uninitialized")
+              head = view["head"] if view else ""
+
+              if stage == "plan":
+                  if legacy_apply and writes_enabled:
+                      require_current_issuer(client, token, scope, event)
+                  result = run_snapshot(client, token, scope, now, hold)
+                  budget = DeleteBudget()
+                  scheduled_apply = logs_enabled and logs_apply and writes_enabled
+                  if action != "logs_only":
+                      reserve = 0
+                      if scheduled_apply:
+                          # 先给日志签发、一次 dry-run 探测和整条执行链留请求。旧策略使用其余预算。
+                          reserve_rest = ISSUER_REST + 2 + GUARD_CAP + log_apply_rest(result, GUARD_CAP)
+                          if client.can_apply(reserve_rest, LOG_APPLY_GRAPHQL):
+                              reserve = reserve_rest + LOG_APPLY_GRAPHQL
+                              client.rest_reserve = reserve_rest
+                              client.graphql_reserve = LOG_APPLY_GRAPHQL
+                      client.limit -= reserve
+                      # 旧策略还要完整列交接发布物和标签。尾页越不过日志预留边界。
+                      legacy_reads = HANDOFF_PAGE_CAP + 1 if reserve else 2
+                      if client.can_read(legacy_reads):
+                          legacy_action(client, token, result, legacy_apply and writes_enabled, event,
+                                        scope, budget, control, hold)
+                      else:
+                          summary("旧清理策略", state="request_budget_deferred")
+                      client.limit += reserve
+                      client.rest_reserve = 0
+                      client.graphql_reserve = 0
+                  if logs_enabled:
+                      current_head = control.view["head"] if control.view else ""
+                      hold = effective_hold(control.view["hold"] if control.view else None, extra)
+                      freeze_plan(client, token, scope, result, hold, path, now, event, target,
+                                  scheduled_apply and budget.remaining > 0, current_head)
+                      checkpoint.write_bytes(plan_bytes({"remaining_delete": budget.remaining,
+                                                         "remaining_api": client.limit}))
+                  return
+
+              budget = DeleteBudget()
+              if target is None:
+                  state = strict_json(checkpoint.read_bytes(), "cleanup budget")
+                  if not isinstance(state, dict) or set(state) != {"remaining_api", "remaining_delete"} or (
+                      type(state["remaining_api"]) is not int or not 0 <= state["remaining_api"] <= API_CAP
+                      or type(state["remaining_delete"]) is not int or not 0 <= state["remaining_delete"] <= MAX_DELETE
+                  ):
+                      die("invalid combined cleanup budget")
+                  client.limit = min(client.limit, state["remaining_api"] - 1)
+                  budget = DeleteBudget(state["remaining_delete"])
+                  if budget.remaining == 0:
+                      summary("Actions 日志执行", state="delete_budget_exhausted")
+                      return
+              if target is not None:
+                  require_current_issuer(client, token, scope, event)
+                  preview_id = config_id(os.environ.get("LOGS_PREVIEW_RUN_ID"))
+                  artifact_id = config_id(os.environ.get("LOGS_ARTIFACT_ID"))
+                  raw, source = download_frozen_plan(client, token, scope, preview_id, artifact_id)
+                  digest = os.environ.get("CONFIRM_DIGEST", "").strip().lower()
+              else:
+                  source = require_current_issuer(client, token, scope, event)
+                  raw = path.read_bytes()
+                  digest = os.environ.get("PLAN_DIGEST", "")
+              plan, cutoff = verify_plan(raw, digest, scope, source, target, now)
+              if not plan["control_head"] or plan["control_head"] != head or (
+                  plan["protection_digest"] != hold["digest"]
+              ):
+                  die("cleanup protection changed since preview")
+              result = run_snapshot(client, token, scope, cutoff, hold)
+              if target is not None and plan["candidates"]:
+                  status, latest = read_run(client, token, preview_id)
+                  if status != 200 or any(latest.get(key) != source.get(key) for key in (
+                      "repository", "workflow_id", "run_attempt", "status", "conclusion", "head_sha"
+                  )):
+                      die("logs preview run changed after loading the frozen plan")
+              outcome = delete_frozen_logs(client, token, plan, log_candidates(result, hold, cutoff, scope),
+                                           scope, budget, control)
+              summary("Actions 日志执行", planned=len(plan["candidates"]),
+                      delete_requests=outcome["delete_requests"], verified_deleted=outcome["verified_deleted"],
+                      already_missing=outcome["already_missing"], protected=plan["protected_count"],
+                      remaining=outcome["remaining"],
+                      **{key: value for key, value in sorted(outcome.items()) if key not in {
+                          "delete_requests", "verified_deleted", "already_missing", "remaining"
+                      }})
+              if outcome["stopped"]:
+                  sys.exit(1)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+      - name: 生成冻结清单并执行旧清理策略
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLEANUP_HOLD: ${{ secrets.BUNDLE_DEPOT_CLEANUP_HOLD }}
+        run: python3 "$RUNNER_TEMP/cleanup-actions.py" plan
+      - name: 保存日志预演
+        if: steps.plan.outputs.upload_plan == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ${{ steps.plan.outputs.artifact_name }}
+          path: ${{ runner.temp }}/logs-plan.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: 按冻结清单删除日志
+        if: steps.plan.outputs.apply_logs == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLEANUP_HOLD: ${{ secrets.BUNDLE_DEPOT_CLEANUP_HOLD }}
+          PLAN_DIGEST: ${{ steps.plan.outputs.plan_digest }}
+        run: python3 "$RUNNER_TEMP/cleanup-actions.py" apply
