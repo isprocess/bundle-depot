@@ -1,0 +1,194 @@
+name: p407748 installer probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: p407748-installer-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Build and sign probe packages
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          INSTALLER_CERT_SHA1: B5161DF769898EAAA51039A218AD51C99E08F4B4
+          INSTALLER_P12: ${{ secrets.MAC_INSTALLER_CSC_LINK }}
+          INSTALLER_P12_PASSWORD: ${{ secrets.MAC_INSTALLER_CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test -n "$INSTALLER_P12"
+          test -n "$INSTALLER_P12_PASSWORD"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/installer-signing.XXXXXX")"
+          keychain="$work/signing.keychain-db"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -f "$work/signing.p12" "$work/component.pkg"' EXIT
+          keychain_password="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$keychain_password"
+          printf '%s' "$INSTALLER_P12" | base64 -D -o "$work/signing.p12"
+          unset INSTALLER_P12
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$work/signing.p12" -f pkcs12 -P "$INSTALLER_P12_PASSWORD" \
+            -T /usr/bin/productsign -T /usr/bin/productbuild -k "$keychain"
+          rm -f "$work/signing.p12"
+          unset INSTALLER_P12_PASSWORD
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          identity="$(security find-identity -v "$keychain" | awk -F '"' -v fp="$INSTALLER_CERT_SHA1" '$1 ~ fp && $2 ~ /^Developer ID Installer: / {print $2}')"
+          test -n "$identity"
+          dest="$RUNNER_TEMP/installer-probe"
+          mkdir -p "$work/scripts" "$work/payload" "$dest/component" "$dest/product"
+          printf '%s\n' 'Installer path probe' > "$work/payload/marker.txt"
+          chmod 0644 "$work/payload/marker.txt"
+          cat > "$work/scripts/postinstall" <<'SH'
+          #!/bin/bash
+          set -eu
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          umask 077
+          classify_path() {
+            case "${1##*/}" in
+              'Installer-Path-Probe--sample.pkg') printf '%s' marker ;;
+              'Installer-Path-Probe--sample (1).pkg') printf '%s' duplicate ;;
+              'Installer-Path-Probe.pkg') printf '%s' plain ;;
+              'component.pkg') printf '%s' embedded ;;
+              '') printf '%s' empty ;;
+              *) printf '%s' other ;;
+            esac
+          }
+          root=/private/var/db/installer-path-probe
+          test ! -L "$root"
+          install -d -m 0700 "$root"
+          test "$(stat -f '%u:%Lp' "$root")" = '0:700'
+          uid="$(id -u)"
+          console_uid="$(stat -f '%u' /dev/console)"
+          tmp="$(mktemp "$root/result.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          {
+            printf 'argument_1=%s\n' "$(classify_path "${1:-}")"
+            printf 'package_path=%s\n' "$(classify_path "${PACKAGE_PATH:-}")"
+            if test "$uid" = 0; then printf 'runs_as_root=yes\n'; else printf 'runs_as_root=no\n'; fi
+            if test "$console_uid" -ge 500; then printf 'user_console_present=yes\n'; else printf 'user_console_present=no\n'; fi
+            ps -axo uid=,comm= | awk -v uid="$console_uid" '
+              $2 ~ /(^|\/)Installer$/ {total++; if ($1 == uid) same++}
+              END {printf "gui_owner_matches_console=%s\n", total == 0 ? "unobserved" : total == 1 && same == 1 ? "yes" : "ambiguous"}
+            '
+          } > "$tmp"
+          mv -f "$tmp" "$root/result"
+          SH
+          chmod 0755 "$work/scripts/postinstall"
+          pkgbuild --root "$work/payload" --scripts "$work/scripts" \
+            --identifier com.example.installer-path-probe --version 1 \
+            --install-location '/Library/Application Support/InstallerPathProbe' "$work/component.pkg"
+          productsign --keychain "$keychain" --sign "$identity" --timestamp \
+            "$work/component.pkg" "$dest/component/Installer-Path-Probe--sample.pkg"
+          productbuild --keychain "$keychain" --sign "$identity" --timestamp \
+            --package "$work/component.pkg" "$dest/product/Installer-Path-Probe--sample.pkg"
+
+      - name: Notarize and verify probe packages
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/installer-notary.XXXXXX")"
+          keychain="$work/notary.keychain-db"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -f "$work/result.json"' EXIT
+          keychain_password="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$keychain_password"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          xcrun notarytool store-credentials installer-notary --keychain "$keychain" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          cd "$RUNNER_TEMP/installer-probe"
+          for format in component product; do
+            pkg="$format/Installer-Path-Probe--sample.pkg"
+            exit_status=0
+            xcrun notarytool submit "$pkg" --keychain "$keychain" --keychain-profile installer-notary \
+              --wait --timeout 12m --output-format json > "$work/result.json" || exit_status=$?
+            status="$(plutil -extract status raw -o - "$work/result.json" 2>/dev/null || true)"
+            printf '%s notarization=%s exit_status=%s\n' "$format" "${status:-unknown}" "$exit_status"
+            if [[ "$status" = Invalid ]]; then
+              submission="$(plutil -extract id raw -o - "$work/result.json")"
+              xcrun notarytool log "$submission" --keychain "$keychain" --keychain-profile installer-notary
+            fi
+            test "$exit_status" = 0
+            test "$status" = Accepted
+            xcrun stapler staple "$pkg"
+            xcrun stapler validate "$pkg"
+            pkgutil --check-signature "$pkg"
+            spctl --assess --type install --verbose=4 "$pkg"
+          done
+          shasum -a 256 component/*.pkg product/*.pkg > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Measure package path in command-line Installer
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/installer-probe"
+          staged="$(mktemp -d "$RUNNER_TEMP/installer-input.XXXXXX")"
+          result=/private/var/db/installer-path-probe/result
+          receipt_id=com.example.installer-path-probe
+          verify_result() {
+            local evidence="$1"
+            # 每次安装均须生成完整的新记录，文件名分类保留 runner 的观测值。
+            test "$(awk 'END {print NR}' <<< "$evidence")" -eq 5
+            grep -Eq '^argument_1=(marker|duplicate|plain|embedded|empty|other)$' <<< "$evidence"
+            grep -Eq '^package_path=(marker|duplicate|plain|embedded|empty|other)$' <<< "$evidence"
+            grep -Fxq 'runs_as_root=yes' <<< "$evidence"
+            grep -Eq '^user_console_present=(yes|no)$' <<< "$evidence"
+            grep -Eq '^gui_owner_matches_console=(yes|ambiguous|unobserved)$' <<< "$evidence"
+          }
+          {
+            printf 'runner_arch=%s\n' "$(uname -m)"
+            printf 'macos=%s\n' "$(sw_vers -productVersion)"
+            for format in component product; do
+              for name in 'Installer-Path-Probe--sample.pkg' 'Installer-Path-Probe--sample (1).pkg' 'Installer-Path-Probe.pkg'; do
+                cp "$format/Installer-Path-Probe--sample.pkg" "$staged/$name"
+                sudo rm -f "$result"
+                if pkgutil --pkg-info "$receipt_id" >/dev/null 2>&1; then
+                  sudo pkgutil --forget "$receipt_id" >/dev/null
+                fi
+                printf '\nformat=%s input=%s\n' "$format" "$name"
+                sudo installer -pkg "$staged/$name" -target / >&2
+                receipt="$(pkgutil --pkg-info "$receipt_id")"
+                grep -Fxq "package-id: $receipt_id" <<< "$receipt"
+                grep -Fxq 'version: 1' <<< "$receipt"
+                evidence="$(sudo cat "$result")"
+                verify_result "$evidence"
+                printf 'receipt_id=%s\nreceipt_version=1\n%s\n' "$receipt_id" "$evidence"
+              done
+            done
+          } | tee cli-evidence.txt
+          test "$(grep -c '^receipt_version=1$' cli-evidence.txt)" -eq 6
+
+      - name: Upload verified probe and CLI evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: installer-probe-${{ matrix.arch }}
+          path: ${{ runner.temp }}/installer-probe
+          retention-days: 7
+          if-no-files-found: error
