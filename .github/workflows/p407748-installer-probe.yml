@@ -62,7 +62,7 @@ jobs:
           chmod 0644 "$work/payload/marker.txt"
           cat > "$work/scripts/postinstall" <<'SH'
           #!/bin/bash
-          set -eEu
+          set -eEuo pipefail
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           umask 077
           stage=start
@@ -97,9 +97,18 @@ jobs:
             printf 'package_path=%s\n' "$(classify_path "${PACKAGE_PATH:-}")"
             if test "$uid" = 0; then printf 'runs_as_root=yes\n'; else printf 'runs_as_root=no\n'; fi
             if test "$console_uid" -ge 500; then printf 'user_console_present=yes\n'; else printf 'user_console_present=no\n'; fi
-            ps -axo uid=,comm= | awk -v uid="$console_uid" '
-              $2 ~ /(^|\/)Installer$/ {total++; if ($1 == uid) same++}
-              END {printf "gui_owner_matches_console=%s\n", total == 0 ? "unobserved" : total == 1 && same == 1 ? "yes" : "ambiguous"}
+            # 用独立语句计算分类，兼容 macOS 自带的 awk。
+            ps -axo uid=,comm= | awk -v console_uid="$console_uid" '
+              $2 ~ /(^|\/)Installer$/ {
+                total++
+                if ($1 == console_uid) same++
+              }
+              END {
+                result = "unobserved"
+                if (total > 0) result = "ambiguous"
+                if (total == 1 && same == 1) result = "yes"
+                print "gui_owner_matches_console=" result
+              }
             '
           } > "$tmp"
           stage=commit_result
