@@ -184,8 +184,9 @@ jobs:
                 fi
                 printf '\nformat=%s input=%s\n' "$format" "$name"
                 if ! sudo installer -dumplog -pkg "$staged/$name" -target / > "$staged/install.log" 2>&1; then
-                  # 只有当前探针的安装失败才回显诊断，避免上传 runner 的全局日志。
+                  # CLI 日志只有失败摘要，脚本标准错误由 PackageKit 写入系统安装日志。
                   tail -n 60 "$staged/install.log" >&2
+                  sudo tail -n 160 /var/log/install.log | grep -E 'installer-path-probe|\./postinstall' | tail -n 28 >&2 || true
                   exit 1
                 fi
                 receipt="$(pkgutil --pkg-info "$receipt_id")"
