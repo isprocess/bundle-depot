@@ -62,9 +62,11 @@ jobs:
           chmod 0644 "$work/payload/marker.txt"
           cat > "$work/scripts/postinstall" <<'SH'
           #!/bin/bash
-          set -eu
+          set -eEu
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           umask 077
+          stage=start
+          trap 'status=$?; printf "installer-path-probe: stage=%s exit=%s\n" "$stage" "$status" >&2' ERR
           classify_path() {
             case "${1##*/}" in
               'Installer-Path-Probe--sample.pkg') printf '%s' marker ;;
@@ -75,10 +77,17 @@ jobs:
               *) printf '%s' other ;;
             esac
           }
+          stage=prepare_result_directory
           root=/private/var/db/installer-path-probe
           test ! -L "$root"
           install -d -m 0700 "$root"
-          test "$(stat -f '%u:%Lp' "$root")" = '0:700'
+          stage=check_result_directory
+          dir_owner_mode="$(stat -f '%u:%Lp' "$root")"
+          if [[ "$dir_owner_mode" != '0:700' ]]; then
+            printf 'installer-path-probe: result_directory_owner_mode=%s\n' "$dir_owner_mode" >&2
+            exit 1
+          fi
+          stage=write_result
           uid="$(id -u)"
           console_uid="$(stat -f '%u' /dev/console)"
           tmp="$(mktemp "$root/result.XXXXXX")"
@@ -93,6 +102,7 @@ jobs:
               END {printf "gui_owner_matches_console=%s\n", total == 0 ? "unobserved" : total == 1 && same == 1 ? "yes" : "ambiguous"}
             '
           } > "$tmp"
+          stage=commit_result
           mv -f "$tmp" "$root/result"
           SH
           chmod 0755 "$work/scripts/postinstall"
@@ -173,7 +183,11 @@ jobs:
                   sudo pkgutil --forget "$receipt_id" >/dev/null
                 fi
                 printf '\nformat=%s input=%s\n' "$format" "$name"
-                sudo installer -pkg "$staged/$name" -target / >&2
+                if ! sudo installer -dumplog -pkg "$staged/$name" -target / > "$staged/install.log" 2>&1; then
+                  # 只有当前探针的安装失败才回显诊断，避免上传 runner 的全局日志。
+                  tail -n 60 "$staged/install.log" >&2
+                  exit 1
+                fi
                 receipt="$(pkgutil --pkg-info "$receipt_id")"
                 grep -Fxq "package-id: $receipt_id" <<< "$receipt"
                 grep -Fxq 'version: 1' <<< "$receipt"
