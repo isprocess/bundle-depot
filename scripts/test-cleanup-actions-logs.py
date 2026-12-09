@@ -353,6 +353,15 @@ class CleanupActionsLogsTest(unittest.TestCase):
         source = sample(90, path=legacy, workflow_id=364231983, event="workflow_dispatch")
         self.assert_stops(lambda: self.actions["verify_issuer"](source, SCOPE, 364231983, 90, "workflow_dispatch"))
 
+    def test_only_the_migrated_workflow_owns_the_six_hour_schedule(self):
+        root = WORKFLOW.parents[2]
+        legacy = (root / ".github/workflows/cleanup-handoffs.yml").read_text(encoding="utf-8")
+        migrated = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("schedule:", legacy)
+        self.assertIn('schedule:\n    - cron: "17 */6 * * *"', migrated)
+        self.assertIn("workflow_dispatch:", legacy)
+        self.assertIn("workflow_dispatch:", migrated)
+
     def test_no_durable_control_prevents_log_delete_even_with_valid_snapshot(self):
         _, plan, result = self.frozen()
         api = FakeApi(self)
