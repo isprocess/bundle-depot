@@ -2,6 +2,11 @@ name: p407748 installer probe
 
 on:
   workflow_dispatch:
+    inputs:
+      run_legacy_probe:
+        description: "运行旧版 dummy Installer 路径探针"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -11,7 +16,7 @@ concurrency:
 
 jobs:
   probe:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.run_legacy_probe
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -216,3 +221,300 @@ jobs:
           path: ${{ runner.temp }}/installer-probe
           retention-days: 7
           if-no-files-found: error
+
+  stable-install:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - arch: arm64
+            app_arch: arm64
+            runner: macos-15
+            sha256: 3cac8b1a00abdfce6b175b48a98b66458381ad91918668855ff968e5ba255d96
+          - arch: x64
+            app_arch: x86_64
+            runner: macos-15-intel
+            sha256: 5951ecdf6b4a6e8e6b2657f7094cd7cb325b548584a38255d640f681382ed0ee
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_VERSION: 0.4.46
+      EXPECTED_ARCH: ${{ matrix.app_arch }}
+      EXPECTED_SHA256: ${{ matrix.sha256 }}
+      OFFICIAL_BASE_URL: ${{ vars.H3_OFFICIAL_BASE_URL }}
+    steps:
+      - name: Verify, install, and cold-launch official stable PKG
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          test -n "$OFFICIAL_BASE_URL"
+          test -n "$EXPECTED_VERSION"
+          test "$(printf '%s' "$EXPECTED_SHA256" | wc -c | tr -d ' ')" -eq 64
+
+          evidence="$RUNNER_TEMP/h3-stable-install-${{ matrix.arch }}"
+          pkg="$RUNNER_TEMP/H3-Studio-$EXPECTED_VERSION-mac-${{ matrix.arch }}.pkg"
+          app="/Applications/H3 Studio.app"
+          executable="$app/Contents/MacOS/H3 Studio"
+          receipt_id=com.baoliren.aistudio
+          user_data="$RUNNER_TEMP/h3-stable-userdata-${{ matrix.arch }}"
+          app_pid=""
+          mkdir -p "$evidence"
+
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if test -n "$app_pid" && kill -0 "$app_pid" 2>/dev/null; then
+              kill -TERM "$app_pid" 2>/dev/null
+              for _ in $(seq 1 20); do
+                kill -0 "$app_pid" 2>/dev/null || break
+                sleep 0.25
+              done
+              kill -KILL "$app_pid" 2>/dev/null
+            fi
+            while IFS= read -r remaining_pid; do
+              test -n "$remaining_pid" || continue
+              kill -TERM "$remaining_pid" 2>/dev/null
+            done < <(pgrep -f '^/Applications/H3 Studio\.app/Contents/MacOS/H3 Studio( |$)' || true)
+            sleep 1
+            if test -d "$app"; then
+              sudo rm -rf "$app"
+            fi
+            sudo pkgutil --forget "$receipt_id" >/dev/null 2>&1
+            rm -rf "$user_data" "$RUNNER_TEMP/H3-Studio-$EXPECTED_VERSION-mac-${{ matrix.arch }}.pkg"
+            rm -rf "$HOME/Library/Application Support/H3 Studio" \
+              "$HOME/Library/Application Support/com.baoliren.aistudio" \
+              "$HOME/Library/Caches/H3 Studio" "$HOME/Library/Logs/H3 Studio"
+            receipt_remaining=no
+            app_remaining=no
+            process_remaining=0
+            pkgutil --pkg-info "$receipt_id" >/dev/null 2>&1 && receipt_remaining=yes
+            test -e "$app" && app_remaining=yes
+            process_remaining="$(pgrep -f '^/Applications/H3 Studio\.app/Contents/MacOS/H3 Studio( |$)' | wc -l | tr -d ' ')"
+            {
+              printf 'app_remaining=%s\n' "$app_remaining"
+              printf 'receipt_remaining=%s\n' "$receipt_remaining"
+              printf 'process_remaining=%s\n' "$process_remaining"
+              printf 'user_data_remaining=%s\n' "$(test -e "$user_data" && printf yes || printf no)"
+            } > "$evidence/cleanup.txt"
+            if [[ "$status" -eq 0 ]] \
+              && [[ "$app_remaining" != no || "$receipt_remaining" != no || "$process_remaining" != 0 ]]; then
+              status=1
+            fi
+            printf 'cleanup_status=%s cleanup_evidence=%s\n' \
+              "$(test "$status" -eq 0 && printf passed || printf failed)" "$evidence/cleanup.txt"
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          endpoint="$OFFICIAL_BASE_URL/api/desktop/updates/latest?platform=macos-${{ matrix.arch }}&current_version=0.0.0&app_id=$receipt_id&channel=stable&include_installer=1&installer_format=pkg"
+          curl --fail --silent --show-error --location \
+            --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 \
+            -H 'Cache-Control: no-cache' \
+            "$endpoint" -o "$evidence/metadata.raw.json"
+
+          uv_python=python3
+          "$uv_python" - "$evidence/metadata.raw.json" "$EXPECTED_VERSION" \
+            "${{ matrix.arch }}" "$EXPECTED_SHA256" "$evidence" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import time
+          from urllib.parse import urlparse
+
+          raw_path = pathlib.Path(sys.argv[1])
+          expected_version, arch, expected_sha, evidence = sys.argv[2:]
+          payload = json.loads(raw_path.read_text(encoding="utf-8"))
+          data = payload.get("data")
+          if not isinstance(data, dict):
+              raise SystemExit("metadata data 缺失")
+          installer = data.get("installer")
+          if not isinstance(installer, dict):
+              raise SystemExit("PKG installer 缺失")
+          expected_name = f"H3-Studio-{expected_version}-mac-{arch}.pkg"
+          if (
+              data.get("status") != "update"
+              or data.get("channel") != "stable"
+              or data.get("test_only") is not False
+              or data.get("platform") != f"macos-{arch}"
+              or data.get("latest_version") != expected_version
+              or data.get("required") is not True
+              or installer.get("kind") != "macos_pkg"
+              or installer.get("file_name") != expected_name
+              or installer.get("sha256") != expected_sha
+              or not isinstance(installer.get("bytes"), int)
+              or installer["bytes"] <= 0
+              or not isinstance(installer.get("expires_at_ms"), int)
+              or installer["expires_at_ms"] <= int(time.time() * 1000)
+          ):
+              raise SystemExit("stable PKG 元数据不符合预期")
+          url = installer.get("url")
+          parsed = urlparse(url) if isinstance(url, str) else None
+          if (
+              parsed is None
+              or parsed.scheme != "https"
+              or parsed.netloc != "file.baoliren.com"
+              or not parsed.path.startswith(f"/ai-studio/releases/stable/macos-{arch}/{expected_version}/")
+              or not parsed.query
+          ):
+              raise SystemExit("stable PKG 下载地址不符合预期")
+          evidence_path = pathlib.Path(evidence)
+          (evidence_path / "download-url.txt").write_text(url + "\n", encoding="utf-8")
+          sanitized = {
+              "channel": data["channel"],
+              "kind": installer["kind"],
+              "version": data["latest_version"],
+              "platform": data["platform"],
+              "release_id": data.get("release_id"),
+              "test_only": data["test_only"],
+              "required": data["required"],
+              "file_name": installer["file_name"],
+              "bytes": installer["bytes"],
+              "sha256": installer["sha256"],
+              "expires_at_ms": installer["expires_at_ms"],
+              "url_path": parsed.path,
+          }
+          (evidence_path / "metadata.json").write_text(
+              json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          # 原始响应含七牛短签，只用于当前 runner 的受限下载，不进入公开 artifact。
+          raw_path.unlink()
+          print(json.dumps(sanitized, ensure_ascii=False))
+          PY
+
+          expected_bytes="$(python3 - "$evidence/metadata.json" <<'PY'
+          import json
+          import sys
+          print(json.load(open(sys.argv[1], encoding="utf-8"))["bytes"])
+          PY
+          )"
+          curl --fail --silent --show-error --location \
+            --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 \
+            -H 'Cache-Control: no-cache' \
+            -o "$pkg" "$(cat "$evidence/download-url.txt")"
+          rm -f "$evidence/download-url.txt"
+          actual_bytes="$(stat -f '%z' "$pkg")"
+          test "$actual_bytes" = "$expected_bytes"
+          actual_sha256="$(shasum -a 256 "$pkg" | awk '{print $1}')"
+          test "$actual_sha256" = "$EXPECTED_SHA256"
+          {
+            printf 'runner_arch=%s\n' "$(uname -m)"
+            printf 'macos=%s\n' "$(sw_vers -productVersion)"
+            printf 'pkg_bytes=%s\n' "$actual_bytes"
+            printf 'pkg_sha256=%s\n' "$actual_sha256"
+          } | tee "$evidence/download.txt"
+
+          pkgutil --check-signature "$pkg" 2>&1 | tee "$evidence/pkg-signature.txt"
+          spctl --assess --type install --verbose=4 "$pkg" 2>&1 | tee "$evidence/pkg-assessment.txt"
+          xcrun stapler validate "$pkg" 2>&1 | tee "$evidence/pkg-stapler.txt"
+
+          if pkgutil --pkg-info "$receipt_id" >/dev/null 2>&1; then
+            sudo pkgutil --forget "$receipt_id" >/dev/null
+          fi
+          sudo installer -dumplog -pkg "$pkg" -target / 2>&1 | tee "$evidence/install.log"
+          receipt="$(pkgutil --pkg-info "$receipt_id")"
+          printf '%s\n' "$receipt" | tee "$evidence/receipt.txt"
+          printf '%s\n' "$receipt" | grep -Fxq "package-id: $receipt_id"
+          printf '%s\n' "$receipt" | grep -Fxq "version: $EXPECTED_VERSION"
+          test -d "$app"
+          test -x "$executable"
+
+          installed_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          installed_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+          url_scheme="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$app/Contents/Info.plist")"
+          installed_arch="$(lipo -archs "$executable")"
+          test "$installed_version" = "$EXPECTED_VERSION"
+          test "$installed_bundle_id" = "$receipt_id"
+          test "$url_scheme" = h3studio
+          test "$installed_arch" = "$EXPECTED_ARCH"
+          codesign --verify --deep --strict --verbose=4 "$app" 2>&1 | tee "$evidence/app-codesign-verify.txt"
+          codesign -d --verbose=4 "$app" 2>&1 | tee "$evidence/app-codesign-info.txt"
+          spctl --assess --type execute --verbose=4 "$app" 2>&1 | tee "$evidence/app-assessment.txt"
+          xcrun stapler validate "$app" 2>&1 | tee "$evidence/app-stapler.txt"
+          {
+            printf 'bundle_id=%s\n' "$installed_bundle_id"
+            printf 'version=%s\n' "$installed_version"
+            printf 'architecture=%s\n' "$installed_arch"
+            printf 'url_scheme=%s\n' "$url_scheme"
+          } | tee "$evidence/app.txt"
+
+          mkdir -p "$user_data"
+          open -n "$app" --args --user-data-dir="$user_data"
+          for _ in $(seq 1 60); do
+            app_pid="$(pgrep -f '^/Applications/H3 Studio\.app/Contents/MacOS/H3 Studio( |$)' | head -n 1 || true)"
+            test -n "$app_pid" && break
+            sleep 1
+          done
+          test -n "$app_pid"
+          kill -0 "$app_pid"
+
+          window_probe="$RUNNER_TEMP/h3-window-probe-${{ matrix.arch }}.swift"
+          cat > "$window_probe" <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+
+          guard CommandLine.arguments.count == 2, let pid = Int(CommandLine.arguments[1]) else {
+              exit(2)
+          }
+          let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+          let windows = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
+          let owned = windows.filter { window in
+              let ownerPid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.intValue
+              let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue
+              let bounds = window[kCGWindowBounds as String] as? [String: Any]
+              let width = (bounds?["Width"] as? NSNumber)?.doubleValue ?? 0
+              let height = (bounds?["Height"] as? NSNumber)?.doubleValue ?? 0
+              return ownerPid == pid && layer == 0 && width >= 600 && height >= 400
+          }
+          let summary = owned.map { window -> [String: Any] in
+              let bounds = window[kCGWindowBounds as String] as? [String: Any] ?? [:]
+              return [
+                  "owner_pid": pid,
+                  "layer": (window[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1,
+                  "width": (bounds["Width"] as? NSNumber)?.doubleValue ?? 0,
+                  "height": (bounds["Height"] as? NSNumber)?.doubleValue ?? 0,
+              ]
+          }
+          let data = try JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys])
+          print(String(data: data, encoding: .utf8) ?? "[]")
+          SWIFT
+          window_probe_bin="$RUNNER_TEMP/h3-window-probe-${{ matrix.arch }}"
+          xcrun swiftc "$window_probe" -o "$window_probe_bin"
+          window_count=0
+          for _ in $(seq 1 60); do
+            window_json="$("$window_probe_bin" "$app_pid")"
+            window_count="$(printf '%s' "$window_json" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+            test "$window_count" -gt 0 && break
+            kill -0 "$app_pid"
+            sleep 1
+          done
+          test "$window_count" -gt 0
+          sleep 10
+          kill -0 "$app_pid"
+          window_json="$("$window_probe_bin" "$app_pid")"
+          window_count="$(printf '%s' "$window_json" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+          test "$window_count" -gt 0
+          {
+            printf 'pid=%s\n' "$app_pid"
+            printf 'process_alive_after_10s=yes\n'
+            printf 'main_window_count=%s\n' "$window_count"
+            printf 'windows=%s\n' "$window_json"
+          } | tee "$evidence/cold-launch.txt"
+
+          printf 'stable_install=passed\n' | tee "$evidence/result.txt"
+
+      - name: Upload stable install evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: stable-install-${{ matrix.arch }}
+          path: ${{ runner.temp }}/h3-stable-install-${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: warn
