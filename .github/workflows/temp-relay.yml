@@ -1,0 +1,44 @@
+name: temporary-relay
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+
+jobs:
+  relay:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: relay
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ secrets.TEMP_RELAY_ARTIFACT_ID }}
+          UPLOAD_URL: ${{ secrets.TEMP_RELAY_URL }}
+          UPLOAD_KEY: ${{ secrets.TEMP_RELAY_KEY }}
+          UPLOAD_TOKEN: ${{ secrets.TEMP_RELAY_TOKEN }}
+        run: |
+          set -euo pipefail
+          meta="$RUNNER_TEMP/artifact.json"
+          archive="$RUNNER_TEMP/artifact.zip"
+          curl -fsSL --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" \
+            -o "$meta"
+          expected_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["digest"].split(":",1)[1])' "$meta")"
+          expected_size="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["size_in_bytes"])' "$meta")"
+          curl -fsSL --retry 5 --retry-all-errors --continue-at - \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" \
+            -o "$archive"
+          test "$(stat -c '%s' "$archive")" = "$expected_size"
+          printf '%s  %s\n' "$expected_digest" "$archive" | sha256sum -c -
+          curl -fsS \
+            -F "token=$UPLOAD_TOKEN" \
+            -F "key=$UPLOAD_KEY" \
+            -F "file=@$archive" \
+            -o "$RUNNER_TEMP/upload.json" \
+            "$UPLOAD_URL"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("hash"),str) and d.get("key")==sys.argv[2]; print("upload-ok")' "$RUNNER_TEMP/upload.json" "$UPLOAD_KEY"
