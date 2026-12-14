@@ -99,7 +99,7 @@ jobs:
                   path.unlink(missing_ok=True)
 
           completed = []
-          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+          with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
               futures = [pool.submit(upload, chunk) for chunk in chunks]
               for future in concurrent.futures.as_completed(futures):
                   index, size, qiniu_hash = future.result()
