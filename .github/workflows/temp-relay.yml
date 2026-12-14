@@ -49,7 +49,7 @@ jobs:
 
           archive = pathlib.Path(os.environ["ARCHIVE"])
           plan = json.loads(os.environ["CHUNKS_JSON"])
-          upload_url = plan["upload_url"]
+          upload_url = "https://upload.qiniup.com/"
           chunks = plan["chunks"]
           if sum(int(chunk["size"]) for chunk in chunks) != archive.stat().st_size:
               raise SystemExit("CHUNK_PLAN_SIZE_MISMATCH")
@@ -99,7 +99,7 @@ jobs:
                   path.unlink(missing_ok=True)
 
           completed = []
-          with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
+          with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
               futures = [pool.submit(upload, chunk) for chunk in chunks]
               for future in concurrent.futures.as_completed(futures):
                   index, size, qiniu_hash = future.result()
