@@ -195,12 +195,6 @@ jobs:
           H3_FFPROBE_MAKE: ${{ matrix.target == 'windows-x64' && format('{0}/msys2-make-4.4.1/usr/bin/make.exe', runner.temp) || '' }}
         run: |
           set -euo pipefail
-          EXEC="$GITHUB_WORKSPACE/.github/bin/bundle-tool-$TARGET"
-          case "$TARGET" in
-            windows-*) EXEC="$EXEC.exe" ;;
-            *) EXEC="$EXEC.bin" ;;
-          esac
-          chmod +x "$EXEC"
           # Windows 与 macOS 使用独立证书；macOS 的 P12 不能当作 Windows Authenticode。
           if [[ "$TARGET" == macos-* ]]; then
             export CSC_LINK="$MAC_CSC_LINK"
@@ -217,20 +211,67 @@ jobs:
               printf '1\n' > .ci-test-only
             fi
           fi
-          if [[ "$TARGET" == macos-* ]]; then
-            # bundle-tool 会清空插件环境，签名 Secrets 无法到达 build.mjs。
-            # macOS 直接执行同一构建脚本，保留相同 BUNDLE_* 上下文和输出合同。
+          # bundle-tool 会清空插件环境；签名 Secrets 和 FFprobe 构建工具都无法
+          # 可靠到达 build.mjs。三平台统一直连同一构建脚本并由 workflow 补齐
+          # Windows 可信 v2 结果的摘要字段，避免本机 EV 工具链被静默丢弃。
+          if [[ "$TARGET" == windows-* ]]; then
+            export BUNDLE_SOURCE_ROOT="$(cygpath -w "$PWD")"
+            export BUNDLE_OUTPUT_DIR="$(cygpath -w "$RUNNER_TEMP/pkg-$TARGET")"
+          else
             export BUNDLE_SOURCE_ROOT="$PWD"
             export BUNDLE_OUTPUT_DIR="$RUNNER_TEMP/pkg-$TARGET"
-            export BUNDLE_TAG="$TAG"
-            export BUNDLE_SOURCE_COMMIT_SHA="$SHA"
-            export BUNDLE_REQUEST_ID="$RID"
-            export BUNDLE_PLATFORM="$TARGET"
-            node scripts/release/build.mjs \
-              --platform "$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" \
-              --output "$BUNDLE_OUTPUT_DIR"
-          else
-            "$EXEC" run --source . --output "$RUNNER_TEMP/pkg-$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" --platform "$TARGET"
+          fi
+          export BUNDLE_TAG="$TAG"
+          export BUNDLE_SOURCE_COMMIT_SHA="$SHA"
+          export BUNDLE_REQUEST_ID="$RID"
+          export BUNDLE_PLATFORM="$TARGET"
+          node scripts/release/build.mjs \
+            --platform "$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" \
+            --output "$BUNDLE_OUTPUT_DIR"
+          if [[ "$TARGET" == windows-* ]]; then
+            node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          const output = process.env.BUNDLE_OUTPUT_DIR;
+          const resultPath = path.join(output, 'release-result.json');
+          const raw = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+          if (
+            raw.schema !== 'bundle-tool.release-result.v2'
+            || raw.kind !== 'files'
+            || !Array.isArray(raw.assets)
+            || raw.assets.length === 0
+          ) {
+            throw new Error('WINDOWS_RELEASE_RESULT_INVALID');
+          }
+          const assets = raw.assets.map((asset) => {
+            if (
+              typeof asset.name !== 'string'
+              || !/^[A-Za-z0-9._-]+$/u.test(asset.name)
+              || asset.platform !== 'windows-x64'
+            ) {
+              throw new Error('WINDOWS_RELEASE_ASSET_INVALID');
+            }
+            const bytes = fs.readFileSync(path.join(output, 'assets', asset.name));
+            return {
+              name: asset.name,
+              platform: asset.platform,
+              size: bytes.length,
+              sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+            };
+          });
+          const canonical = {
+            schema: raw.schema,
+            kind: raw.kind,
+            name: raw.name,
+            tag: raw.tag,
+            source_commit_sha: raw.source_commit_sha,
+            request_id: raw.request_id,
+            assets,
+          };
+          fs.writeFileSync(resultPath, `${JSON.stringify(canonical, null, 2)}\n`);
+          fs.copyFileSync('scripts/release/README.md', path.join(output, 'usage.md'));
+          NODE
           fi
       - name: upload-pkg
         uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874
