@@ -118,6 +118,35 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: src/.node-version
+      - name: setup-ffprobe-toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == windows-x64 ]]; then
+            PACKAGE_URL="$(node -e 'const x=require("./src/scripts/release/ffprobe/msys2-make.lock.json"); process.stdout.write(x.package.download_url)')"
+            PACKAGE_SHA256="$(node -e 'const x=require("./src/scripts/release/ffprobe/msys2-make.lock.json"); process.stdout.write(x.package.sha256)')"
+            ARCHIVE="$RUNNER_TEMP/msys2-make.pkg.tar.zst"
+            curl -fL --retry 3 --retry-delay 2 "$PACKAGE_URL" -o "$ARCHIVE"
+            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2]){process.stderr.write("MSYS2_MAKE_SHA256_MISMATCH\n");process.exit(1);}' "$ARCHIVE" "$PACKAGE_SHA256"
+            ZSTD_DIR="$RUNNER_TEMP/msys2-make-zstd"
+            MAKE_DIR="$RUNNER_TEMP/msys2-make-4.4.1"
+            mkdir -p "$ZSTD_DIR" "$MAKE_DIR"
+            SEVEN_ZIP="/c/Program Files/7-Zip/7z.exe"
+            [[ -x "$SEVEN_ZIP" ]] || SEVEN_ZIP="$(command -v 7z)"
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$ZSTD_DIR")" "$ARCHIVE" >/dev/null
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$MAKE_DIR")" "$ZSTD_DIR/msys2-make.pkg.tar" >/dev/null
+            MAKE_EXE="$MAKE_DIR/usr/bin/make.exe"
+            "$MAKE_EXE" --version | grep -Fx 'Built for x86_64-pc-msys' >/dev/null
+            echo "H3_FFPROBE_MAKE=$(cygpath -w "$MAKE_EXE")" >> "$GITHUB_ENV"
+            nasm -v
+          else
+            if ! command -v nasm >/dev/null 2>&1; then
+              brew install nasm
+            fi
+            nasm -v
+            make --version | sed -n '1p'
+          fi
       - name: notary-auth-check
         if: startsWith(matrix.target, 'macos-')
         env:
@@ -143,7 +172,7 @@ jobs:
             *) EXEC="$EXEC.bin" ;;
           esac
           chmod +x "$EXEC"
-          "$EXEC" assert-files --root src --files .node-version,package.json,package-lock.json,release.toml,index.html,tsconfig.json,vite.config.ts,electron/main.ts,electron/preload.ts,src/main.tsx,scripts/release/build.py,scripts/release/build.mjs,scripts/release/build-channel.mjs,scripts/release/build-electron.mjs,scripts/release/electron-builder.yml,scripts/release/targets.json,scripts/release/after-pack.cjs,scripts/release/notarize-macos-dmg.mjs,scripts/release/verify-artifact-signatures.mjs,scripts/release/windows-signing.mjs
+          "$EXEC" assert-files --root src --files .node-version,package.json,package-lock.json,release.toml,index.html,tsconfig.json,vite.config.ts,electron/main.ts,electron/preload.ts,electron/services/frame-optimization/service.ts,src/main.tsx,src/features/creation/frame-optimization-state.ts,src/features/creation/use-frame-optimization.ts,scripts/release/build.py,scripts/release/build.mjs,scripts/release/build-channel.mjs,scripts/release/build-electron.mjs,scripts/release/electron-builder.yml,scripts/release/targets.json,scripts/release/after-pack.cjs,scripts/release/notarize-macos-dmg.mjs,scripts/release/verify-artifact-signatures.mjs,scripts/release/windows-signing.mjs,scripts/release/ffprobe/build-ffprobe.mjs,scripts/release/ffprobe/bundle-contract.mjs,scripts/release/ffprobe/release-evidence.mjs,scripts/release/ffprobe/ffmpeg-8.1.3.lock.json,scripts/release/ffprobe/msys2-make.lock.json,scripts/release/ffprobe/LICENSE.md,scripts/release/ffprobe/SOURCE.md
       - name: run-plugin
         env:
           TAG: ${{ needs.validate.outputs.tag }}
@@ -163,6 +192,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          H3_FFPROBE_MAKE: ${{ matrix.target == 'windows-x64' && format('{0}/msys2-make-4.4.1/usr/bin/make.exe', runner.temp) || '' }}
         run: |
           set -euo pipefail
           EXEC="$GITHUB_WORKSPACE/.github/bin/bundle-tool-$TARGET"
