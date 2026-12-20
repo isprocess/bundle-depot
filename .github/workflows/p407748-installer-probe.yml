@@ -232,18 +232,18 @@ jobs:
           - arch: arm64
             app_arch: arm64
             runner: macos-15
-            sha256: 3cac8b1a00abdfce6b175b48a98b66458381ad91918668855ff968e5ba255d96
+            sha256: b0623f4bd4a77dc18fed73e34a6a161016e28c4a5268da1bfb59f524ce84f82a
           - arch: x64
             app_arch: x86_64
             runner: macos-15-intel
-            sha256: 5951ecdf6b4a6e8e6b2657f7094cd7cb325b548584a38255d640f681382ed0ee
+            sha256: 7726c36496b813f4dbb3357a64ab17f3140362bc3ae20032053a64f88f19f114
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     defaults:
       run:
         shell: bash
     env:
-      EXPECTED_VERSION: 0.4.46
+      EXPECTED_VERSION: 0.4.64
       EXPECTED_ARCH: ${{ matrix.app_arch }}
       EXPECTED_SHA256: ${{ matrix.sha256 }}
       OFFICIAL_BASE_URL: ${{ vars.H3_OFFICIAL_BASE_URL }}
