@@ -264,6 +264,7 @@ jobs:
           receipt_id=com.baoliren.aistudio
           user_data="$RUNNER_TEMP/h3-stable-userdata-${{ matrix.arch }}"
           app_pid=""
+          ui_dir=""
           mkdir -p "$evidence"
 
           cleanup() {
@@ -288,6 +289,9 @@ jobs:
             fi
             sudo pkgutil --forget "$receipt_id" >/dev/null 2>&1
             rm -rf "$user_data" "$RUNNER_TEMP/H3-Studio-$EXPECTED_VERSION-mac-${{ matrix.arch }}.pkg"
+            if test -n "$ui_dir"; then
+              rm -rf "$ui_dir"
+            fi
             rm -rf "$HOME/Library/Application Support/H3 Studio" \
               "$HOME/Library/Application Support/com.baoliren.aistudio" \
               "$HOME/Library/Caches/H3 Studio" "$HOME/Library/Logs/H3 Studio"
@@ -445,8 +449,114 @@ jobs:
             printf 'url_scheme=%s\n' "$url_scheme"
           } | tee "$evidence/app.txt"
 
-          mkdir -p "$user_data"
-          open -n "$app" --args --user-data-dir="$user_data"
+          ui_dir="$RUNNER_TEMP/h3-ui-click-${{ matrix.arch }}"
+          mkdir -p "$ui_dir" "$user_data"
+          npm install --prefix "$ui_dir" --no-audit --no-fund --silent --save-exact playwright-core@1.65.0
+          cat > "$ui_dir/probe.cjs" <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { chromium } = require('playwright-core');
+
+          const port = Number(process.argv[2]);
+          const outDir = process.argv[3];
+          let browser;
+          let context;
+          let page;
+          const pageErrors = [];
+
+          async function findLoginPage(targetContext) {
+            const deadline = Date.now() + 45_000;
+            while (Date.now() < deadline) {
+              for (const candidate of targetContext.pages()) {
+                const visible = await candidate
+                  .getByRole('heading', { name: '登录', level: 2 })
+                  .isVisible()
+                  .catch(() => false);
+                if (visible) return candidate;
+              }
+              await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            throw new Error('UI_LOGIN_NOT_VISIBLE');
+          }
+
+          (async () => {
+            try {
+              browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+              context = browser.contexts()[0];
+              if (!context) throw new Error('UI_CONTEXT_MISSING');
+              page = await findLoginPage(context);
+              page.on('pageerror', error => pageErrors.push(String(error?.message ?? error)));
+              const form = page.locator('.h3-account-form');
+              await form.waitFor({ state: 'visible', timeout: 10_000 });
+              const viewport = await page.evaluate(() => ({
+                width: window.innerWidth,
+                height: window.innerHeight,
+                dpr: window.devicePixelRatio,
+              }));
+              const status = page.getByRole('status');
+              await page.getByRole('button', { name: '登录', exact: true }).click();
+              await status.waitFor({ state: 'visible', timeout: 5_000 });
+              const emptyLoginMessage = (await status.textContent() ?? '').trim();
+              if (!emptyLoginMessage) throw new Error('UI_EMPTY_LOGIN_MESSAGE_MISSING');
+
+              await page.getByLabel('邮箱', { exact: true }).fill('not-an-email');
+              await page.getByRole('button', { name: '登录', exact: true }).click();
+              const invalidEmailMessage = (await status.textContent() ?? '').trim();
+              if (!invalidEmailMessage) throw new Error('UI_INVALID_EMAIL_MESSAGE_MISSING');
+
+              await page.getByLabel('邮箱', { exact: true }).fill('ui-probe@qq.com');
+              await page.getByLabel('密码', { exact: true }).fill('short');
+              await page.getByRole('button', { name: '登录', exact: true }).click();
+              const invalidPasswordMessage = (await status.textContent() ?? '').trim();
+              if (!invalidPasswordMessage || invalidPasswordMessage === invalidEmailMessage) {
+                throw new Error('UI_INVALID_PASSWORD_MESSAGE_MISSING');
+              }
+              await page.getByLabel('邮箱', { exact: true }).fill('');
+              await page.getByLabel('密码', { exact: true }).fill('');
+
+              await page.getByRole('button', { name: '显示密码', exact: true }).click();
+              await page.getByRole('button', { name: '隐藏密码', exact: true }).waitFor({ state: 'visible' });
+              await page.getByRole('button', { name: '隐藏密码', exact: true }).click();
+              await page.getByRole('button', { name: '显示密码', exact: true }).waitFor({ state: 'visible' });
+
+              await page.getByRole('button', { name: '注册', exact: true }).click();
+              await page.getByRole('heading', { name: '注册', level: 2 }).waitFor({ state: 'visible' });
+              await page.getByRole('button', { name: '返回登录', exact: true }).click();
+              await page.getByRole('heading', { name: '登录', level: 2 }).waitFor({ state: 'visible' });
+
+              fs.mkdirSync(outDir, { recursive: true });
+              await page.screenshot({ path: path.join(outDir, 'login-click.png') });
+              const evidence = {
+                schema: 'h3.desktop.macos-ui-click-probe.v1',
+                platform: process.platform,
+                architecture: process.arch,
+                viewport,
+                empty_login_validation: true,
+                invalid_email_validation: true,
+                invalid_password_validation: true,
+                password_visibility_toggle: true,
+                register_and_return: true,
+                page_errors: pageErrors.length,
+                screenshot: 'login-click.png',
+              };
+              fs.writeFileSync(
+                path.join(outDir, 'ui-click.json'),
+                `${JSON.stringify(evidence, null, 2)}\n`,
+                'utf8',
+              );
+              console.log(JSON.stringify({ status: 'ok', ...evidence }));
+              if (pageErrors.length > 0) throw new Error('UI_PAGE_ERRORS');
+            } finally {
+              if (page && !page.isClosed()) await page.close().catch(() => {});
+              if (context) await context.close().catch(() => {});
+              if (browser) await browser.close().catch(() => {});
+            }
+          })().catch(error => {
+            console.error(String(error?.message ?? error));
+            process.exitCode = 1;
+          });
+          JS
+          open -n "$app" --args --remote-debugging-port=0 --user-data-dir="$user_data"
           for _ in $(seq 1 60); do
             app_pid="$(pgrep -f '^/Applications/H3 Studio\.app/Contents/MacOS/H3 Studio( |$)' | head -n 1 || true)"
             test -n "$app_pid" && break
@@ -508,7 +618,26 @@ jobs:
             printf 'windows=%s\n' "$window_json"
           } | tee "$evidence/cold-launch.txt"
 
+          ui_port=""
+          for _ in $(seq 1 60); do
+            if test -s "$user_data/DevToolsActivePort"; then
+              ui_port="$(head -n 1 "$user_data/DevToolsActivePort" | tr -d '\r')"
+              if [[ "$ui_port" =~ ^[0-9]+$ ]]; then
+                break
+              fi
+            fi
+            kill -0 "$app_pid"
+            sleep 1
+          done
+          test -n "$ui_port"
+          (
+            cd "$ui_dir"
+            node probe.cjs "$ui_port" "$evidence/ui-click"
+          ) | tee "$evidence/ui-click-result.txt"
+          grep -Fq '"status":"ok"' "$evidence/ui-click-result.txt"
+
           printf 'stable_install=passed\n' | tee "$evidence/result.txt"
+          printf 'ui_click=passed\n' | tee -a "$evidence/result.txt"
 
       - name: Upload stable install evidence
         if: always()
