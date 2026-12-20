@@ -464,27 +464,47 @@ jobs:
           let page;
           const pageErrors = [];
 
-          async function findLoginPage(targetContext) {
-            const deadline = Date.now() + 45_000;
+          async function findLoginPage(targetBrowser) {
+            const deadline = Date.now() + 60_000;
             while (Date.now() < deadline) {
-              for (const candidate of targetContext.pages()) {
-                const visible = await candidate
-                  .getByRole('heading', { name: '登录', level: 2 })
-                  .isVisible()
-                  .catch(() => false);
-                if (visible) return candidate;
+              for (const targetContext of targetBrowser.contexts()) {
+                for (const candidate of targetContext.pages()) {
+                  const visible = await candidate
+                    .getByRole('heading', { name: '登录', level: 2 })
+                    .isVisible()
+                    .catch(() => false);
+                  if (visible) return { context: targetContext, page: candidate };
+                }
               }
               await new Promise(resolve => setTimeout(resolve, 250));
             }
+            const diagnostics = [];
+            for (const targetContext of targetBrowser.contexts()) {
+              for (const candidate of targetContext.pages()) {
+                const body = await candidate.locator('body').innerText({ timeout: 1_000 }).catch(() => '');
+                diagnostics.push({
+                  url: candidate.url(),
+                  title: await candidate.title().catch(() => ''),
+                  body: body.replace(/\s+/g, ' ').slice(0, 300),
+                });
+              }
+            }
+            fs.mkdirSync(outDir, { recursive: true });
+            fs.writeFileSync(
+              path.join(outDir, 'ui-click-timeout.json'),
+              `${JSON.stringify({ context_count: targetBrowser.contexts().length, pages: diagnostics }, null, 2)}\n`,
+              'utf8',
+            );
             throw new Error('UI_LOGIN_NOT_VISIBLE');
           }
 
           (async () => {
             try {
               browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-              context = browser.contexts()[0];
-              if (!context) throw new Error('UI_CONTEXT_MISSING');
-              page = await findLoginPage(context);
+              if (browser.contexts().length === 0) throw new Error('UI_CONTEXT_MISSING');
+              const found = await findLoginPage(browser);
+              context = found.context;
+              page = found.page;
               page.on('pageerror', error => pageErrors.push(String(error?.message ?? error)));
               const form = page.locator('.h3-account-form');
               await form.waitFor({ state: 'visible', timeout: 10_000 });
