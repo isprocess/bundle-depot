@@ -470,7 +470,7 @@ jobs:
               for (const targetContext of targetBrowser.contexts()) {
                 for (const candidate of targetContext.pages()) {
                   const visible = await candidate
-                    .getByRole('heading', { name: '登录', level: 2 })
+                    .getByRole('heading', { name: '登录', level: 1 })
                     .isVisible()
                     .catch(() => false);
                   if (visible) return { context: targetContext, page: candidate };
@@ -540,9 +540,9 @@ jobs:
               await page.getByRole('button', { name: '显示密码', exact: true }).waitFor({ state: 'visible' });
 
               await page.getByRole('button', { name: '注册', exact: true }).click();
-              await page.getByRole('heading', { name: '注册', level: 2 }).waitFor({ state: 'visible' });
+              await page.getByRole('heading', { name: '注册', level: 1 }).waitFor({ state: 'visible' });
               await page.getByRole('button', { name: '返回登录', exact: true }).click();
-              await page.getByRole('heading', { name: '登录', level: 2 }).waitFor({ state: 'visible' });
+              await page.getByRole('heading', { name: '登录', level: 1 }).waitFor({ state: 'visible' });
 
               fs.mkdirSync(outDir, { recursive: true });
               await page.screenshot({ path: path.join(outDir, 'login-click.png') });
