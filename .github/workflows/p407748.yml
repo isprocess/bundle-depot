@@ -206,6 +206,20 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          # macOS 的 GnuPG 2.5 会在临时目录创建 daemon socket；/var/folders 长路径会超过
+          # Unix socket 上限，固定到短 /tmp，保持构建与签名夹具不变。
+          if [[ "$TARGET" == macos-* ]]; then
+            export TMPDIR=/tmp
+          fi
+          # Windows 的 GNU Make 不处理带空格的 shell 路径；通过临时 junction 提供
+          # 无空格的 Git Bash 入口，避免云端 test-only 构建阻断 macOS 正式 handoff。
+          if [[ "$TARGET" == windows-* ]]; then
+            GIT_BASH_SHORT_ROOT="$(cygpath -u "$RUNNER_TEMP")/git-short"
+            GIT_BASH_SHORT_WIN="$(cygpath -w "$GIT_BASH_SHORT_ROOT")"
+            GIT_ROOT_WIN="$(cygpath -w /)"
+            MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$GIT_BASH_SHORT_WIN" "$GIT_ROOT_WIN" >/dev/null
+            export PATH="$GIT_BASH_SHORT_ROOT/usr/bin:$PATH"
+          fi
           # Windows 与 macOS 使用独立证书；macOS 的 P12 不能当作 Windows Authenticode。
           if [[ "$TARGET" == macos-* ]]; then
             export CSC_LINK="$MAC_CSC_LINK"
