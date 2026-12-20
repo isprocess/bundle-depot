@@ -139,7 +139,19 @@ jobs:
             MAKE_EXE="$MAKE_DIR/usr/bin/make.exe"
             "$MAKE_EXE" --version | grep -Fx 'Built for x86_64-pc-msys' >/dev/null
             echo "H3_FFPROBE_MAKE=$(cygpath -w "$MAKE_EXE")" >> "$GITHUB_ENV"
-            nasm -v
+            NASM_VERSION=3.02
+            NASM_URL="https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip"
+            NASM_SHA256="161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7"
+            NASM_ARCHIVE="$RUNNER_TEMP/nasm-3.02-win64.zip"
+            NASM_DIR="$RUNNER_TEMP/nasm-tools"
+            curl -fL --retry 3 --retry-delay 2 "$NASM_URL" -o "$NASM_ARCHIVE"
+            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2]){process.stderr.write("NASM_SHA256_MISMATCH\n");process.exit(1);}' "$NASM_ARCHIVE" "$NASM_SHA256"
+            mkdir -p "$NASM_DIR"
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$NASM_DIR")" "$NASM_ARCHIVE" >/dev/null
+            NASM_EXE="$NASM_DIR/nasm-$NASM_VERSION/nasm.exe"
+            test -f "$NASM_EXE"
+            test "$("$NASM_EXE" -v | sed -n '1p')" = 'NASM version 3.02 compiled on Jun 28 2026'
+            echo "H3_FFPROBE_NASM=$(cygpath -w "$NASM_EXE")" >> "$GITHUB_ENV"
           else
             if ! command -v nasm >/dev/null 2>&1; then
               brew install nasm
@@ -192,7 +204,6 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          H3_FFPROBE_MAKE: ${{ matrix.target == 'windows-x64' && format('{0}/msys2-make-4.4.1/usr/bin/make.exe', runner.temp) || '' }}
         run: |
           set -euo pipefail
           # Windows 与 macOS 使用独立证书；macOS 的 P12 不能当作 Windows Authenticode。
