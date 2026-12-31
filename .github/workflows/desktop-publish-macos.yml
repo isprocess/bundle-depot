@@ -319,6 +319,7 @@ jobs:
           H3_NORMAL_QINIU_NAME: ${{ secrets.H3_NORMAL_QINIU_NAME }}
           H3_NORMAL_QINIU_CDN: ${{ secrets.H3_NORMAL_QINIU_CDN }}
           H3_NORMAL_DESKTOP_RELEASE_HMAC: ${{ secrets.H3_NORMAL_DESKTOP_RELEASE_HMAC }}
+          H3_DESKTOP_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
