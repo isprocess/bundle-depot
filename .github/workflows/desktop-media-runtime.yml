@@ -1,0 +1,199 @@
+name: desktop-media-runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      desktop_sha:
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: desktop-media-runtime-${{ inputs.desktop_sha }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-22.04
+    permissions: {}
+    outputs:
+      desktop_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: checkout-executor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          sparse-checkout: .github/bin
+          sparse-checkout-cone-mode: false
+      - name: verify-master-source
+        id: source
+        env:
+          DESKTOP_SHA: ${{ inputs.desktop_sha }}
+          SOURCE_GIT_TOKEN: ${{ secrets.SOURCE_GIT_TOKEN }}
+          SOURCE_GIT_API: ${{ secrets.SOURCE_GIT_API }}
+        run: |
+          set -euo pipefail
+          [[ "$DESKTOP_SHA" =~ ^[0-9a-f]{40}$ ]]
+          response="$RUNNER_TEMP/master-branch.json"
+          curl -fsS -H "PRIVATE-TOKEN: $SOURCE_GIT_TOKEN" \
+            "${SOURCE_GIT_API%/}/projects/407748/repository/branches/master" \
+            -o "$response"
+          actual="$(node -e 'const x=require(process.argv[1]); if(x.name!=="master"||!/^[0-9a-f]{40}$/.test(x.commit?.id||"")) process.exit(1); process.stdout.write(x.commit.id);' "$response")"
+          [[ "$actual" == "$DESKTOP_SHA" ]]
+          printf 'sha=%s\n' "$DESKTOP_SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            os: windows-2022
+          - target: macos-arm64
+            os: macos-15
+          - target: macos-x64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout-executor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          sparse-checkout: .github/bin
+          sparse-checkout-cone-mode: false
+      - name: fetch-desktop-source
+        env:
+          SOURCE_GIT_TOKEN: ${{ secrets.SOURCE_GIT_TOKEN }}
+          SOURCE_GIT_API: ${{ secrets.SOURCE_GIT_API }}
+          SOURCE_GIT_PROJECT: '407748'
+          SHA: ${{ needs.validate.outputs.desktop_sha }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          EXEC="$GITHUB_WORKSPACE/.github/bin/bundle-tool-$TARGET"
+          case "$TARGET" in
+            windows-*) EXEC="$EXEC.exe" ;;
+            *) EXEC="$EXEC.bin" ;;
+          esac
+          chmod +x "$EXEC"
+          "$EXEC" fetch-source --output "$GITHUB_WORKSPACE/desktop"
+      - name: setup-node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: desktop/.node-version
+      - name: assert-media-build-files
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          EXEC="$GITHUB_WORKSPACE/.github/bin/bundle-tool-$TARGET"
+          case "$TARGET" in
+            windows-*) EXEC="$EXEC.exe" ;;
+            *) EXEC="$EXEC.bin" ;;
+          esac
+          chmod +x "$EXEC"
+          "$EXEC" assert-files --root desktop --files \
+            .node-version,package.json,scripts/release/media-runtime/contract.mjs,scripts/release/media-runtime/build.mjs,scripts/release/media-runtime/ffmpeg-source.lock.json,tests/release/media-runtime-source.test.mjs,tests/release/media-runtime-build.test.mjs
+      - name: test-media-contract
+        run: |
+          set -euo pipefail
+          cd desktop
+          node --test tests/release/media-runtime-source.test.mjs tests/release/media-runtime-build.test.mjs
+      - name: setup-toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          LOCK="$GITHUB_WORKSPACE/desktop/scripts/release/media-runtime/ffmpeg-source.lock.json"
+          if [[ "$TARGET" == windows-x64 ]]; then
+            GIT_BASH_SHORT_ROOT="$(cygpath -u "$RUNNER_TEMP")/git-short"
+            GIT_BASH_SHORT_WIN="$(cygpath -w "$GIT_BASH_SHORT_ROOT")"
+            GIT_ROOT_WIN="$(cygpath -w /)"
+            MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$GIT_BASH_SHORT_WIN" "$GIT_ROOT_WIN" >/dev/null
+            MAKE_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].make.download_url)' "$(cygpath -w "$LOCK")")"
+            MAKE_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].make.sha256)' "$(cygpath -w "$LOCK")")"
+            MAKE_ARCHIVE="$RUNNER_TEMP/msys2-make.pkg.tar.zst"
+            curl -fL --retry 3 --retry-delay 2 "$MAKE_URL" -o "$MAKE_ARCHIVE"
+            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2])process.exit(1);' "$(cygpath -w "$MAKE_ARCHIVE")" "$MAKE_SHA256"
+            ZSTD_DIR="$RUNNER_TEMP/msys2-make-zstd"
+            MAKE_DIR="$RUNNER_TEMP/msys2-make-4.4.1"
+            mkdir -p "$ZSTD_DIR" "$MAKE_DIR"
+            SEVEN_ZIP="/c/Program Files/7-Zip/7z.exe"
+            [[ -x "$SEVEN_ZIP" ]] || SEVEN_ZIP="$(command -v 7z)"
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$ZSTD_DIR")" "$MAKE_ARCHIVE" >/dev/null
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$MAKE_DIR")" "$ZSTD_DIR/msys2-make.pkg.tar" >/dev/null
+            MAKE_EXE="$MAKE_DIR/usr/bin/make.exe"
+            NASM_VERSION="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].nasm.expected_version)' "$(cygpath -w "$LOCK")")"
+            NASM_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].nasm.download_url)' "$(cygpath -w "$LOCK")")"
+            NASM_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].nasm.sha256)' "$(cygpath -w "$LOCK")")"
+            NASM_ARCHIVE="$RUNNER_TEMP/nasm-$NASM_VERSION-win64.zip"
+            NASM_DIR="$RUNNER_TEMP/nasm-tools-$NASM_VERSION"
+            NASM_EXE="$NASM_DIR/nasm-$NASM_VERSION/nasm.exe"
+            curl -fL --retry 3 --retry-delay 2 "$NASM_URL" -o "$NASM_ARCHIVE"
+            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2])process.exit(1);' "$(cygpath -w "$NASM_ARCHIVE")" "$NASM_SHA256"
+            mkdir -p "$NASM_DIR"
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$NASM_DIR")" "$NASM_ARCHIVE" >/dev/null
+            test -f "$MAKE_EXE"
+            test -f "$NASM_EXE"
+            echo "H3_MEDIA_BASH=$(cygpath -w "$GIT_BASH_SHORT_ROOT/usr/bin/bash.exe")" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_GCC=$(cygpath -w "$(command -v gcc)")" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_MAKE=$(cygpath -w "$MAKE_EXE")" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_NASM=$(cygpath -w "$NASM_EXE")" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_SOURCE_CACHE=$(cygpath -w "$RUNNER_TEMP/h3-media-source-cache")" >> "$GITHUB_ENV"
+            "$(cygpath -w "$(command -v gcc)")" --version | sed -n '1p'
+            "$MAKE_EXE" --version | sed -n '1,2p'
+            "$NASM_EXE" -v
+          else
+            NASM_VERSION="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain[process.argv[2]].nasm.expected_version)' "$LOCK" "$TARGET")"
+            NASM_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain[process.argv[2]].nasm.download_url)' "$LOCK" "$TARGET")"
+            NASM_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain[process.argv[2]].nasm.sha256)' "$LOCK" "$TARGET")"
+            NASM_ARCHIVE="$RUNNER_TEMP/nasm-$NASM_VERSION.tar.xz"
+            NASM_SOURCE="$RUNNER_TEMP/nasm-src-$NASM_VERSION"
+            NASM_PREFIX="$RUNNER_TEMP/nasm-install-$NASM_VERSION"
+            rm -rf "$NASM_SOURCE" "$NASM_PREFIX"
+            mkdir -p "$NASM_SOURCE" "$NASM_PREFIX"
+            curl -fL --retry 3 --retry-delay 2 "$NASM_URL" -o "$NASM_ARCHIVE"
+            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2])process.exit(1);' "$NASM_ARCHIVE" "$NASM_SHA256"
+            tar -xf "$NASM_ARCHIVE" -C "$NASM_SOURCE"
+            cd "$NASM_SOURCE/nasm-$NASM_VERSION"
+            CC=/usr/bin/clang ./configure --prefix="$NASM_PREFIX"
+            make -j"$(sysctl -n hw.ncpu)"
+            make install
+            H3_MEDIA_NASM="$NASM_PREFIX/bin/nasm"
+            echo "H3_MEDIA_CLANG=$(xcrun --find clang)" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_MAKE=/usr/bin/make" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_NASM=$H3_MEDIA_NASM" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_SOURCE_CACHE=$RUNNER_TEMP/h3-media-source-cache" >> "$GITHUB_ENV"
+            "$H3_MEDIA_NASM" -v
+            /usr/bin/make --version | sed -n '1p'
+            xcodebuild -version | sed -n '1,2p'
+            xcrun --sdk macosx --show-sdk-version
+          fi
+      - name: build-media-runtime
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILDER_SHA: ${{ needs.validate.outputs.desktop_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == windows-x64 ]]; then
+            OUTPUT="$(cygpath -w "$RUNNER_TEMP/media-runtime-$TARGET")"
+          else
+            OUTPUT="$RUNNER_TEMP/media-runtime-$TARGET"
+          fi
+          cd desktop
+          node scripts/release/media-runtime/build.mjs \
+            --target "$TARGET" \
+            --builder-sha "$BUILDER_SHA" \
+            --output "$OUTPUT"
+      - name: upload-media-artifact
+        uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874
+        with:
+          name: media-runtime-${{ matrix.target }}-${{ needs.validate.outputs.desktop_sha }}
+          path: ${{ runner.temp }}/media-runtime-${{ matrix.target }}
+          retention-days: 7
+          if-no-files-found: error
