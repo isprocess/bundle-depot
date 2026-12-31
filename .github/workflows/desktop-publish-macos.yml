@@ -344,6 +344,7 @@ jobs:
                 update_zip: find('.zip'),
                 installer_dmg: find('.dmg'),
                 installer_pkg: find('.pkg'),
+                app_version: version,
                 team_id: teamId,
                 ffprobe: {
                   lock: ffprobeLock,
