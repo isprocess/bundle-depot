@@ -81,7 +81,22 @@ jobs:
             *) EXEC="$EXEC.bin" ;;
           esac
           chmod +x "$EXEC"
-          "$EXEC" fetch-source --output "$GITHUB_WORKSPACE/desktop"
+          status=1
+          for attempt in 1 2 3; do
+            rm -rf "$GITHUB_WORKSPACE/desktop"
+            log="$RUNNER_TEMP/fetch-desktop-source-$attempt.log"
+            set +e
+            "$EXEC" fetch-source --output "$GITHUB_WORKSPACE/desktop" >"$log" 2>&1
+            status=$?
+            set -e
+            cat "$log"
+            [[ "$status" -eq 0 ]] && break
+            grep -q "retryable network errors" "$log" || break
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          exit "$status"
       - name: setup-node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
