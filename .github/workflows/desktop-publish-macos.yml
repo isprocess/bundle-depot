@@ -18,6 +18,9 @@ on:
       bundle_sha:
         required: true
         type: string
+      source_commit_object_b64:
+        required: true
+        type: string
 
 permissions: {}
 
@@ -41,6 +44,7 @@ jobs:
       RID: ${{ inputs.rid }}
       RUN_ID: ${{ inputs.run_id }}
       BUNDLE_SHA: ${{ inputs.bundle_sha }}
+      SOURCE_COMMIT_OBJECT_B64: ${{ inputs.source_commit_object_b64 }}
     steps:
       - name: validate-inputs
         run: |
@@ -49,6 +53,8 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$SOURCE_COMMIT_OBJECT_B64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          [[ ${#SOURCE_COMMIT_OBJECT_B64} -le 4096 ]]
           [[ "$RID" == "b-${TAG#v}-${SHA:0:12}-"* ]]
           [[ "$RID" =~ ^b-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
       - name: checkout-executor
@@ -73,6 +79,62 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: src/.node-version
+      - name: hydrate-source-git-metadata
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/src"
+          git init -q
+          node - <<'NODE'
+          const { createHash } = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const zlib = require('node:zlib');
+
+          const sourceSha = process.env.SHA;
+          const original = Buffer.from(process.env.SOURCE_COMMIT_OBJECT_B64, 'base64');
+          const originalStore = Buffer.concat([
+            Buffer.from(`commit ${original.length}\0`),
+            original,
+          ]);
+          const actualSha = createHash('sha1').update(originalStore).digest('hex');
+          if (actualSha !== sourceSha) throw new Error('SOURCE_COMMIT_OBJECT_SHA_MISMATCH');
+
+          function writeLooseObject(type, raw) {
+            const store = Buffer.concat([
+              Buffer.from(`${type} ${raw.length}\0`),
+              raw,
+            ]);
+            const id = createHash('sha1').update(store).digest('hex');
+            const directory = path.join('.git', 'objects', id.slice(0, 2));
+            fs.mkdirSync(directory, { recursive: true });
+            fs.writeFileSync(path.join(directory, id.slice(2)), zlib.deflateSync(store));
+            return id;
+          }
+
+          if (writeLooseObject('commit', original) !== sourceSha) {
+            throw new Error('SOURCE_COMMIT_OBJECT_WRITE_MISMATCH');
+          }
+          const emptyTree = writeLooseObject('tree', Buffer.alloc(0));
+          const text = original.toString('utf8');
+          const separator = text.indexOf('\n\n');
+          if (separator < 0) throw new Error('SOURCE_COMMIT_OBJECT_INVALID');
+          const headerLines = text.slice(0, separator).split('\n');
+          const author = headerLines.find((line) => line.startsWith('author '));
+          const committer = headerLines.find((line) => line.startsWith('committer '));
+          if (!author || !committer) throw new Error('SOURCE_COMMIT_IDENTITY_MISSING');
+          const body = text.slice(separator + 2);
+          const replacement = writeLooseObject(
+            'commit',
+            Buffer.from(`tree ${emptyTree}\n${author}\n${committer}\n\n${body}`),
+          );
+          fs.mkdirSync(path.join('.git', 'refs', 'heads'), { recursive: true });
+          fs.mkdirSync(path.join('.git', 'refs', 'replace'), { recursive: true });
+          fs.writeFileSync(path.join('.git', 'refs', 'heads', 'release'), `${sourceSha}\n`);
+          fs.writeFileSync(path.join('.git', 'refs', 'replace', sourceSha), `${replacement}\n`);
+          fs.writeFileSync(path.join('.git', 'HEAD'), 'ref: refs/heads/release\n');
+          NODE
+          git merge-base --is-ancestor "$SHA" HEAD
+          git show -s --format=%ct "$SHA"
       - name: validate-build-run
         env:
           GITHUB_TOKEN: ${{ github.token }}
