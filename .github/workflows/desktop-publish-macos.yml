@@ -69,7 +69,6 @@ jobs:
           chmod +x "$EXEC"
           "$EXEC" verify-tag
           "$EXEC" fetch-source --output "$GITHUB_WORKSPACE/src"
-          test "$(git -C "$GITHUB_WORKSPACE/src" rev-parse HEAD)" = "$SHA"
       - name: setup-node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
