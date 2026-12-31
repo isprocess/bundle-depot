@@ -125,16 +125,19 @@ jobs:
         run: |
           set -euo pipefail
           LOCK="$GITHUB_WORKSPACE/desktop/scripts/release/media-runtime/ffmpeg-source.lock.json"
+          download_pinned() {
+            bash "$GITHUB_WORKSPACE/.github/bin/download-pinned.sh" "$@"
+          }
           if [[ "$TARGET" == windows-x64 ]]; then
             GIT_BASH_SHORT_ROOT="$(cygpath -u "$RUNNER_TEMP")/git-short"
             GIT_BASH_SHORT_WIN="$(cygpath -w "$GIT_BASH_SHORT_ROOT")"
             GIT_ROOT_WIN="$(cygpath -w /)"
             MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$GIT_BASH_SHORT_WIN" "$GIT_ROOT_WIN" >/dev/null
             MAKE_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].make.download_url)' "$(cygpath -w "$LOCK")")"
+            MAKE_BYTES="$(node -e 'const x=require(process.argv[1]); process.stdout.write(String(x.toolchain["windows-x64"].make.bytes))' "$(cygpath -w "$LOCK")")"
             MAKE_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].make.sha256)' "$(cygpath -w "$LOCK")")"
             MAKE_ARCHIVE="$RUNNER_TEMP/msys2-make.pkg.tar.zst"
-            curl -fL --retry 3 --retry-delay 2 "$MAKE_URL" -o "$MAKE_ARCHIVE"
-            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2])process.exit(1);' "$(cygpath -w "$MAKE_ARCHIVE")" "$MAKE_SHA256"
+            download_pinned "$MAKE_URL" "$MAKE_BYTES" "$MAKE_SHA256" "$MAKE_ARCHIVE" msys2-make
             ZSTD_DIR="$RUNNER_TEMP/msys2-make-zstd"
             MAKE_DIR="$RUNNER_TEMP/msys2-make-4.4.1"
             mkdir -p "$ZSTD_DIR" "$MAKE_DIR"
@@ -145,12 +148,12 @@ jobs:
             MAKE_EXE="$MAKE_DIR/usr/bin/make.exe"
             NASM_VERSION="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].nasm.expected_version)' "$(cygpath -w "$LOCK")")"
             NASM_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].nasm.download_url)' "$(cygpath -w "$LOCK")")"
+            NASM_BYTES="$(node -e 'const x=require(process.argv[1]); process.stdout.write(String(x.toolchain["windows-x64"].nasm.bytes))' "$(cygpath -w "$LOCK")")"
             NASM_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].nasm.sha256)' "$(cygpath -w "$LOCK")")"
             NASM_ARCHIVE="$RUNNER_TEMP/nasm-$NASM_VERSION-win64.zip"
             NASM_DIR="$RUNNER_TEMP/nasm-tools-$NASM_VERSION"
             NASM_EXE="$NASM_DIR/nasm-$NASM_VERSION/nasm.exe"
-            curl -fL --retry 3 --retry-delay 2 "$NASM_URL" -o "$NASM_ARCHIVE"
-            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2])process.exit(1);' "$(cygpath -w "$NASM_ARCHIVE")" "$NASM_SHA256"
+            download_pinned "$NASM_URL" "$NASM_BYTES" "$NASM_SHA256" "$NASM_ARCHIVE" nasm
             mkdir -p "$NASM_DIR"
             "$SEVEN_ZIP" x -y -o"$(cygpath -w "$NASM_DIR")" "$NASM_ARCHIVE" >/dev/null
             test -f "$MAKE_EXE"
@@ -166,14 +169,14 @@ jobs:
           else
             NASM_VERSION="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain[process.argv[2]].nasm.expected_version)' "$LOCK" "$TARGET")"
             NASM_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain[process.argv[2]].nasm.download_url)' "$LOCK" "$TARGET")"
+            NASM_BYTES="$(node -e 'const x=require(process.argv[1]); process.stdout.write(String(x.toolchain[process.argv[2]].nasm.bytes))' "$LOCK" "$TARGET")"
             NASM_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain[process.argv[2]].nasm.sha256)' "$LOCK" "$TARGET")"
             NASM_ARCHIVE="$RUNNER_TEMP/nasm-$NASM_VERSION.tar.xz"
             NASM_SOURCE="$RUNNER_TEMP/nasm-src-$NASM_VERSION"
             NASM_PREFIX="$RUNNER_TEMP/nasm-install-$NASM_VERSION"
             rm -rf "$NASM_SOURCE" "$NASM_PREFIX"
             mkdir -p "$NASM_SOURCE" "$NASM_PREFIX"
-            curl -fL --retry 3 --retry-delay 2 "$NASM_URL" -o "$NASM_ARCHIVE"
-            node -e 'const fs=require("node:fs");const crypto=require("node:crypto");const actual=crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex");if(actual!==process.argv[2])process.exit(1);' "$NASM_ARCHIVE" "$NASM_SHA256"
+            download_pinned "$NASM_URL" "$NASM_BYTES" "$NASM_SHA256" "$NASM_ARCHIVE" nasm
             tar -xf "$NASM_ARCHIVE" -C "$NASM_SOURCE"
             cd "$NASM_SOURCE/nasm-$NASM_VERSION"
             CC=/usr/bin/clang ./configure --prefix="$NASM_PREFIX"
