@@ -135,6 +135,11 @@ jobs:
           NODE
           git merge-base --is-ancestor "$SHA" HEAD
           git show -s --format=%ct "$SHA"
+      - name: install-release-dependencies
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/src"
+          npm ci --no-audit --no-fund
       - name: validate-build-run
         env:
           GITHUB_TOKEN: ${{ github.token }}
