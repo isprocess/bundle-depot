@@ -388,7 +388,66 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
-          node scripts/release/publish.mjs \
+          cat > "$RUNNER_TEMP/macos-publish-fetch.mjs" <<'NODE'
+          // 旧冻结脚本固定使用 up-z0 上传域，GitHub macOS runner 上可能超过
+          // Node 内置 fetch 的 300 秒响应上限。这里仅替换发布进程的网络传输层：
+          // 使用七牛桶区查询返回的官方主域与备用域，并保留同一上传令牌和业务校验。
+          import { createRequire } from 'node:module';
+          import { join } from 'node:path';
+          const require = createRequire(join(process.cwd(), 'package.json'));
+          const { Agent, FormData, fetch: undiciFetch } = require('undici');
+          const dispatcher = new Agent({
+            connectTimeout: 60_000,
+            headersTimeout: 15 * 60_000,
+            bodyTimeout: 30 * 60_000,
+          });
+          const legacyUploadOrigin = 'https://up-z0.qiniup.com';
+          const uploadHosts = [
+            'upload.qiniup.com',
+            'upload-jjh.qiniup.com',
+            'upload-xs.qiniup.com',
+          ];
+          const errorCode = (error) => (
+            error?.cause?.code ?? error?.code ?? error?.name ?? 'UNKNOWN'
+          );
+          globalThis.FormData = FormData;
+          globalThis.fetch = async (input, init = {}) => {
+            const raw = typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+            const target = String(raw);
+            if (!target.startsWith(`${legacyUploadOrigin}/`)) {
+              try {
+                return await undiciFetch(input, { ...init, dispatcher });
+              } catch (error) {
+                console.error(`publish_fetch_error:${errorCode(error)}`);
+                throw error;
+              }
+            }
+            const suffix = target.slice(legacyUploadOrigin.length);
+            let lastError;
+            for (const host of uploadHosts) {
+              try {
+                return await undiciFetch(
+                  `https://${host}${suffix}`,
+                  {
+                    ...init,
+                    dispatcher,
+                    signal: AbortSignal.timeout(15 * 60_000),
+                  },
+                );
+              } catch (error) {
+                lastError = error;
+                console.error(`publish_upload_error:${host}:${errorCode(error)}`);
+              }
+            }
+            throw lastError;
+          };
+          NODE
+          node --check "$RUNNER_TEMP/macos-publish-fetch.mjs"
+          node --import "$RUNNER_TEMP/macos-publish-fetch.mjs" scripts/release/publish.mjs \
             --execute --platform macos-pair --channel stable \
             --version "${TAG#v}" --source-sha "$SHA" \
             --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
