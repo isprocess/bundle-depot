@@ -60,26 +60,16 @@ jobs:
       - name: fetch-tagged-source
         env:
           SOURCE_GIT_TOKEN: ${{ secrets.SOURCE_GIT_TOKEN }}
+          SOURCE_GIT_API: ${{ secrets.SOURCE_GIT_API }}
+          SOURCE_GIT_PROJECT: '407748'
+          TARGET: macos-arm64
         run: |
           set -euo pipefail
-          ASKPASS="$RUNNER_TEMP/source-git-askpass.sh"
-          cat > "$ASKPASS" <<'SH'
-          #!/usr/bin/env bash
-          case "$1" in
-            *Username*) printf '%s\n' oauth2 ;;
-            *Password*) printf '%s\n' "${SOURCE_GIT_TOKEN:?missing SOURCE_GIT_TOKEN}" ;;
-            *) exit 1 ;;
-          esac
-          SH
-          chmod 700 "$ASKPASS"
-          export GIT_ASKPASS="$ASKPASS"
-          export GIT_TERMINAL_PROMPT=0
-          git -c credential.helper= \
-            clone --depth 1 --branch "$TAG" --single-branch \
-            https://git.code.tencent.com/dazaiqianyun/ai-studio/h3-studio-desktop.git \
-            "$GITHUB_WORKSPACE/src"
+          EXEC="$GITHUB_WORKSPACE/.github/bin/bundle-tool-macos-arm64.bin"
+          chmod +x "$EXEC"
+          "$EXEC" verify-tag
+          "$EXEC" fetch-source --output "$GITHUB_WORKSPACE/src"
           test "$(git -C "$GITHUB_WORKSPACE/src" rev-parse HEAD)" = "$SHA"
-          test "$(git -C "$GITHUB_WORKSPACE/src" rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
       - name: setup-node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
