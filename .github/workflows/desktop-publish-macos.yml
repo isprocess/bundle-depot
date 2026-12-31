@@ -15,6 +15,9 @@ on:
       run_id:
         required: true
         type: string
+      bundle_sha:
+        required: true
+        type: string
 
 permissions: {}
 
@@ -37,12 +40,14 @@ jobs:
       SHA: ${{ inputs.sha }}
       RID: ${{ inputs.rid }}
       RUN_ID: ${{ inputs.run_id }}
+      BUNDLE_SHA: ${{ inputs.bundle_sha }}
     steps:
       - name: validate-inputs
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
           [[ "$RID" == "b-${TAG#v}-${SHA:0:12}-"* ]]
           [[ "$RID" =~ ^b-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
@@ -51,6 +56,7 @@ jobs:
         with:
           sparse-checkout: .github/bin
           sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: fetch-tagged-source
         env:
           SOURCE_GIT_TOKEN: ${{ secrets.SOURCE_GIT_TOKEN }}
@@ -73,18 +79,154 @@ jobs:
             https://git.code.tencent.com/dazaiqianyun/ai-studio/h3-studio-desktop.git \
             "$GITHUB_WORKSPACE/src"
           test "$(git -C "$GITHUB_WORKSPACE/src" rev-parse HEAD)" = "$SHA"
+          test "$(git -C "$GITHUB_WORKSPACE/src" rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
       - name: setup-node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: src/.node-version
-      - name: download-build-bundle
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
-        with:
-          name: release-bundle
-          path: release-bundle
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
+      - name: validate-build-run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import { createHash } from 'node:crypto';
+          import fs from 'node:fs';
+          import { Readable, Transform } from 'node:stream';
+          import { pipeline } from 'node:stream/promises';
+
+          const repository = process.env.GITHUB_REPOSITORY;
+          const runId = process.env.RUN_ID;
+          const expectedHead = process.env.BUNDLE_SHA;
+          const expectedPath = '.github/workflows/p407748.yml';
+          const headers = {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+            'User-Agent': 'h3-macos-release-publisher',
+            'X-GitHub-Api-Version': '2022-11-28',
+          };
+
+          async function getJson(url) {
+            const response = await fetch(url, { headers });
+            if (!response.ok) {
+              throw new Error(`GITHUB_ARTIFACT_PROVENANCE_HTTP_${response.status}`);
+            }
+            return response.json();
+          }
+
+          const run = await getJson(
+            `https://api.github.com/repos/${repository}/actions/runs/${runId}`,
+          );
+          if (
+            run.repository?.full_name?.toLowerCase() !== repository.toLowerCase()
+            || run.path !== expectedPath
+            || run.name !== process.env.RID
+            || run.display_title !== process.env.RID
+            || run.event !== 'repository_dispatch'
+            || run.head_branch !== 'main'
+            || run.head_sha !== expectedHead
+            || run.status !== 'completed'
+            || run.conclusion !== 'success'
+          ) {
+            throw new Error('BUILD_RUN_PROVENANCE_MISMATCH');
+          }
+
+          const response = await getJson(
+            `https://api.github.com/repos/${repository}/actions/runs/${runId}/artifacts?per_page=100`,
+          );
+          if (
+            !Number.isSafeInteger(response.total_count)
+            || response.total_count < 1
+            || response.total_count > 100
+            || !Array.isArray(response.artifacts)
+            || response.artifacts.length !== response.total_count
+          ) {
+            throw new Error('BUILD_RUN_ARTIFACT_LIST_INCOMPLETE');
+          }
+          const matches = response.artifacts.filter(
+            (artifact) => artifact.name === 'release-bundle',
+          );
+          if (matches.length !== 1) throw new Error('RELEASE_BUNDLE_ARTIFACT_AMBIGUOUS');
+          const artifact = matches[0];
+          if (
+            artifact.expired
+            || !Number.isSafeInteger(artifact.size_in_bytes)
+            || artifact.size_in_bytes < 1
+            || typeof artifact.digest !== 'string'
+            || !/^sha256:[0-9a-f]{64}$/.test(artifact.digest)
+          ) {
+            throw new Error('RELEASE_BUNDLE_ARTIFACT_INVALID');
+          }
+
+          const zipPath = `${process.env.RUNNER_TEMP}/release-bundle.zip`;
+          const zipResponse = await fetch(
+            `https://api.github.com/repos/${repository}/actions/artifacts/${artifact.id}/zip`,
+            { headers, redirect: 'follow' },
+          );
+          if (!zipResponse.ok || !zipResponse.body) {
+            throw new Error(`RELEASE_BUNDLE_DOWNLOAD_HTTP_${zipResponse.status}`);
+          }
+          const sha256 = createHash('sha256');
+          let downloadedBytes = 0;
+          const meter = new Transform({
+            transform(chunk, encoding, callback) {
+              const bytes = Buffer.from(chunk);
+              sha256.update(bytes);
+              downloadedBytes += bytes.byteLength;
+              callback(null, bytes);
+            },
+          });
+          await pipeline(
+            Readable.fromWeb(zipResponse.body),
+            meter,
+            fs.createWriteStream(zipPath, { mode: 0o600 }),
+          );
+          const actualDigest = `sha256:${sha256.digest('hex')}`;
+          if (
+            downloadedBytes !== artifact.size_in_bytes
+            || actualDigest !== artifact.digest
+          ) {
+            throw new Error('RELEASE_BUNDLE_ARTIFACT_DIGEST_MISMATCH');
+          }
+
+          fs.writeFileSync(
+            `${process.env.RUNNER_TEMP}/build-run-metadata.json`,
+            `${JSON.stringify({
+              schema: 'h3.desktop-build-run-metadata.v1',
+              repository,
+              run_id: Number(runId),
+              run_attempt: run.run_attempt,
+              workflow_name: 'p407748',
+              run_name: run.name,
+              workflow_path: run.path,
+              event: run.event,
+              head_branch: run.head_branch,
+              head_sha: run.head_sha,
+              status: run.status,
+              conclusion: run.conclusion,
+              artifact: {
+                id: artifact.id,
+                name: artifact.name,
+                size_in_bytes: artifact.size_in_bytes,
+                digest: artifact.digest,
+                local_archive_digest: actualDigest,
+                local_archive_bytes: downloadedBytes,
+                created_at: artifact.created_at,
+                expires_at: artifact.expires_at,
+              },
+            }, null, 2)}\n`,
+          );
+          NODE
+      - name: extract-verified-build-bundle
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/release-bundle.zip"
+          if unzip -Z1 "$ZIP" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo 'RELEASE_BUNDLE_ARCHIVE_PATH_INVALID' >&2
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/release-bundle"
+          unzip -q "$ZIP" -d "$GITHUB_WORKSPACE/release-bundle"
       - name: validate-bundle-identity
         run: |
           set -euo pipefail
@@ -111,7 +253,14 @@ jobs:
             --dry-run --platform macos-pair --channel stable \
             --version "${TAG#v}" --source-sha "$SHA" \
             --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
-            | tee "$RUNNER_TEMP/macos-pair-dry-run.log"
+            2>&1 | tee "$RUNNER_TEMP/macos-pair-dry-run.log"
+      - name: mark-publish-start
+        run: |
+          set -euo pipefail
+          test ! -e "$GITHUB_WORKSPACE/release-bundle/macos-arm64-publish-receipt.json"
+          test ! -e "$GITHUB_WORKSPACE/release-bundle/macos-x64-publish-receipt.json"
+          node -e 'require("node:fs").writeFileSync(process.argv[1], `${Date.now()}\n`)' \
+            "$RUNNER_TEMP/macos-pair-publish.started_at_ms"
       - name: macos-pair-publish
         env:
           H3_NORMAL_QINIU_AK: ${{ secrets.H3_NORMAL_QINIU_AK }}
@@ -126,7 +275,46 @@ jobs:
             --execute --platform macos-pair --channel stable \
             --version "${TAG#v}" --source-sha "$SHA" \
             --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
-            | tee "$RUNNER_TEMP/macos-pair-publish.log"
+            2>&1 | tee "$RUNNER_TEMP/macos-pair-publish.log"
+      - name: verify-publish-receipts
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('node:fs');
+
+          const version = process.env.TAG.replace(/^v/, '');
+          const startedAtMs = Number(
+            fs.readFileSync(`${process.env.RUNNER_TEMP}/macos-pair-publish.started_at_ms`, 'utf8').trim(),
+          );
+          const checkedAtMs = Date.now();
+          if (!Number.isSafeInteger(startedAtMs) || startedAtMs <= 0) {
+            throw new Error('PUBLISH_START_MARKER_INVALID');
+          }
+          for (const platform of ['macos-arm64', 'macos-x64']) {
+            const path = `${process.env.GITHUB_WORKSPACE}/release-bundle/${platform}-publish-receipt.json`;
+            const receipt = JSON.parse(fs.readFileSync(path, 'utf8'));
+            if (
+              receipt.schema !== 'h3.desktop.qiniu-release-receipt.v1'
+              || receipt.channel !== 'stable'
+              || receipt.platform !== platform
+              || receipt.version !== version
+              || receipt.source_sha !== process.env.SHA
+              || receipt.release_id
+                !== `ai-studio-desktop-v${version}-${process.env.SHA.slice(0, 12)}-${platform}`
+              || !Array.isArray(receipt.keys)
+              || receipt.keys.length < 5
+              || typeof receipt.current !== 'string'
+              || !receipt.current.includes(`/stable/${platform}/`)
+              || typeof receipt.manifest_sha256 !== 'string'
+              || !/^[0-9a-f]{64}$/.test(receipt.manifest_sha256)
+              || !Number.isSafeInteger(receipt.completed_at_ms)
+              || receipt.completed_at_ms < startedAtMs
+              || receipt.completed_at_ms > checkedAtMs + 60_000
+            ) {
+              throw new Error(`PUBLISH_RECEIPT_INVALID:${platform}`);
+            }
+          }
+          NODE
       - name: upload-receipts
         if: always()
         uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874
@@ -135,6 +323,8 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
           path: |
+            ${{ runner.temp }}/build-run-metadata.json
+            ${{ runner.temp }}/macos-pair-publish.started_at_ms
             ${{ runner.temp }}/macos-pair-dry-run.log
             ${{ runner.temp }}/macos-pair-publish.log
             ${{ github.workspace }}/release-bundle/macos-arm64-publish-receipt.json
