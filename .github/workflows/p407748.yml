@@ -118,6 +118,21 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: src/.node-version
+      - name: verify-source-tree
+        env:
+          SOURCE_GIT_TOKEN: ${{ secrets.SOURCE_GIT_TOKEN }}
+          SOURCE_GIT_API: ${{ secrets.SOURCE_GIT_API }}
+          SOURCE_GIT_PROJECT: ${{ needs.validate.outputs.project }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd src
+          node scripts/release/source-commit-evidence.mjs \
+            --root . \
+            --tag "$TAG" \
+            --source-sha "$SHA" \
+            --output "$RUNNER_TEMP/source-evidence.json"
       - name: setup-ffprobe-toolchain
         env:
           TARGET: ${{ matrix.target }}
@@ -184,7 +199,7 @@ jobs:
             *) EXEC="$EXEC.bin" ;;
           esac
           chmod +x "$EXEC"
-          "$EXEC" assert-files --root src --files .node-version,package.json,package-lock.json,release.toml,index.html,tsconfig.json,vite.config.ts,electron/main.ts,electron/preload.ts,electron/services/frame-optimization/service.ts,src/main.tsx,src/features/creation/frame-optimization-state.ts,src/features/creation/use-frame-optimization.ts,scripts/release/build.py,scripts/release/build.mjs,scripts/release/build-channel.mjs,scripts/release/build-electron.mjs,scripts/release/electron-builder.yml,scripts/release/targets.json,scripts/release/after-pack.cjs,scripts/release/notarize-macos-dmg.mjs,scripts/release/verify-artifact-signatures.mjs,scripts/release/windows-signing.mjs,scripts/release/ffprobe/build-ffprobe.mjs,scripts/release/ffprobe/bundle-contract.mjs,scripts/release/ffprobe/release-evidence.mjs,scripts/release/ffprobe/ffmpeg-8.1.3.lock.json,scripts/release/ffprobe/msys2-make.lock.json,scripts/release/ffprobe/LICENSE.md,scripts/release/ffprobe/SOURCE.md
+          "$EXEC" assert-files --root src --files .node-version,package.json,package-lock.json,release.toml,index.html,tsconfig.json,vite.config.ts,electron/main.ts,electron/preload.ts,electron/services/frame-optimization/service.ts,src/main.tsx,src/features/creation/frame-optimization-state.ts,src/features/creation/use-frame-optimization.ts,scripts/release/build.py,scripts/release/build.mjs,scripts/release/build-channel.mjs,scripts/release/build-electron.mjs,scripts/release/electron-builder.yml,scripts/release/targets.json,scripts/release/after-pack.cjs,scripts/release/notarize-macos-dmg.mjs,scripts/release/verify-artifact-signatures.mjs,scripts/release/windows-signing.mjs,scripts/release/release-identity.mjs,scripts/release/source-commit-evidence.mjs,scripts/release/ffprobe/build-ffprobe.mjs,scripts/release/ffprobe/bundle-contract.mjs,scripts/release/ffprobe/release-evidence.mjs,scripts/release/ffprobe/ffmpeg-8.1.3.lock.json,scripts/release/ffprobe/msys2-make.lock.json,scripts/release/ffprobe/LICENSE.md,scripts/release/ffprobe/SOURCE.md
       - name: run-plugin
         env:
           TAG: ${{ needs.validate.outputs.tag }}
@@ -250,6 +265,8 @@ jobs:
           export BUNDLE_SOURCE_COMMIT_SHA="$SHA"
           export BUNDLE_REQUEST_ID="$RID"
           export BUNDLE_PLATFORM="$TARGET"
+          export H3_SOURCE_EVIDENCE_PATH="$RUNNER_TEMP/source-evidence.json"
+          export H3_HANDOFF_REQUEST_ID="$RID"
           node scripts/release/build.mjs \
             --platform "$TARGET" --tag "$TAG" --sha "$SHA" --rid "$RID" \
             --output "$BUNDLE_OUTPUT_DIR"

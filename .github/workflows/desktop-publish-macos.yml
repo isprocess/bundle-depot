@@ -18,9 +18,6 @@ on:
       bundle_sha:
         required: true
         type: string
-      source_commit_object_b64:
-        required: true
-        type: string
 
 permissions: {}
 
@@ -44,7 +41,6 @@ jobs:
       RID: ${{ inputs.rid }}
       RUN_ID: ${{ inputs.run_id }}
       BUNDLE_SHA: ${{ inputs.bundle_sha }}
-      SOURCE_COMMIT_OBJECT_B64: ${{ inputs.source_commit_object_b64 }}
     steps:
       - name: validate-inputs
         run: |
@@ -53,8 +49,6 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
-          [[ "$SOURCE_COMMIT_OBJECT_B64" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
-          [[ ${#SOURCE_COMMIT_OBJECT_B64} -le 4096 ]]
           [[ "$RID" == "b-${TAG#v}-${SHA:0:12}-"* ]]
           [[ "$RID" =~ ^b-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z$ ]]
       - name: checkout-executor
@@ -79,62 +73,19 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: src/.node-version
-      - name: hydrate-source-git-metadata
+      - name: verify-source-tree
+        env:
+          SOURCE_GIT_TOKEN: ${{ secrets.SOURCE_GIT_TOKEN }}
+          SOURCE_GIT_API: ${{ secrets.SOURCE_GIT_API }}
+          SOURCE_GIT_PROJECT: '407748'
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
-          git init -q
-          node - <<'NODE'
-          const { createHash } = require('node:crypto');
-          const fs = require('node:fs');
-          const path = require('node:path');
-          const zlib = require('node:zlib');
-
-          const sourceSha = process.env.SHA;
-          const original = Buffer.from(process.env.SOURCE_COMMIT_OBJECT_B64, 'base64');
-          const originalStore = Buffer.concat([
-            Buffer.from(`commit ${original.length}\0`),
-            original,
-          ]);
-          const actualSha = createHash('sha1').update(originalStore).digest('hex');
-          if (actualSha !== sourceSha) throw new Error('SOURCE_COMMIT_OBJECT_SHA_MISMATCH');
-
-          function writeLooseObject(type, raw) {
-            const store = Buffer.concat([
-              Buffer.from(`${type} ${raw.length}\0`),
-              raw,
-            ]);
-            const id = createHash('sha1').update(store).digest('hex');
-            const directory = path.join('.git', 'objects', id.slice(0, 2));
-            fs.mkdirSync(directory, { recursive: true });
-            fs.writeFileSync(path.join(directory, id.slice(2)), zlib.deflateSync(store));
-            return id;
-          }
-
-          if (writeLooseObject('commit', original) !== sourceSha) {
-            throw new Error('SOURCE_COMMIT_OBJECT_WRITE_MISMATCH');
-          }
-          const emptyTree = writeLooseObject('tree', Buffer.alloc(0));
-          const text = original.toString('utf8');
-          const separator = text.indexOf('\n\n');
-          if (separator < 0) throw new Error('SOURCE_COMMIT_OBJECT_INVALID');
-          const headerLines = text.slice(0, separator).split('\n');
-          const author = headerLines.find((line) => line.startsWith('author '));
-          const committer = headerLines.find((line) => line.startsWith('committer '));
-          if (!author || !committer) throw new Error('SOURCE_COMMIT_IDENTITY_MISSING');
-          const body = text.slice(separator + 2);
-          const replacement = writeLooseObject(
-            'commit',
-            Buffer.from(`tree ${emptyTree}\n${author}\n${committer}\n\n${body}`),
-          );
-          fs.mkdirSync(path.join('.git', 'refs', 'heads'), { recursive: true });
-          fs.mkdirSync(path.join('.git', 'refs', 'replace'), { recursive: true });
-          fs.writeFileSync(path.join('.git', 'refs', 'heads', 'release'), `${sourceSha}\n`);
-          fs.writeFileSync(path.join('.git', 'refs', 'replace', sourceSha), `${replacement}\n`);
-          fs.writeFileSync(path.join('.git', 'HEAD'), 'ref: refs/heads/release\n');
-          NODE
-          git merge-base --is-ancestor "$SHA" HEAD
-          git show -s --format=%ct "$SHA"
+          node scripts/release/source-commit-evidence.mjs \
+            --root . \
+            --tag "$TAG" \
+            --source-sha "$SHA" \
+            --output "$RUNNER_TEMP/source-evidence.json"
       - name: install-release-dependencies
         run: |
           set -euo pipefail
@@ -301,75 +252,44 @@ jobs:
           NODE
           test -s "release-bundle/upload/H3-Studio-${TAG#v}-mac-arm64.pkg"
           test -s "release-bundle/upload/H3-Studio-${TAG#v}-mac-x64.pkg"
+      - name: macos-pair-preflight
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/src"
+          node scripts/release/release.mjs \
+            --phase preflight --platform macos-pair --channel stable \
+            --version "${TAG#v}" --tag "$TAG" --source-sha "$SHA" --rid "$RID" \
+            --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
+            --source-root "$GITHUB_WORKSPACE/src" \
+            --source-evidence "$RUNNER_TEMP/source-evidence.json" \
+            --require-macos-pkg \
+            2>&1 | tee "$RUNNER_TEMP/macos-pair-preflight.log"
       - name: macos-pair-dry-run
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
-          node scripts/release/publish.mjs \
-            --dry-run --platform macos-pair --channel stable \
-            --version "${TAG#v}" --source-sha "$SHA" \
+          node scripts/release/release.mjs \
+            --phase dry-run --platform macos-pair --channel stable \
+            --version "${TAG#v}" --tag "$TAG" --source-sha "$SHA" --rid "$RID" \
             --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
+            --source-root "$GITHUB_WORKSPACE/src" \
+            --source-evidence "$RUNNER_TEMP/source-evidence.json" \
+            --require-macos-pkg \
             2>&1 | tee "$RUNNER_TEMP/macos-pair-dry-run.log"
-      - name: diagnose-raw-macos-signatures
+      - name: macos-pair-verify-native
         env:
           H3_DESKTOP_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
-          node --input-type=module - <<'NODE'
-          import fs from 'node:fs';
-          import path from 'node:path';
-          import { verifyArtifactSignature } from './scripts/release/verify-artifact-signatures.mjs';
-          import { loadFfprobeLock } from './scripts/release/ffprobe/bundle-contract.mjs';
-          import { loadFfmpegRuntimeLock } from './scripts/release/ffmpeg/runtime-contract.mjs';
-
-          const version = process.env.TAG.replace(/^v/, '');
-          const artifactDir = path.join(process.env.GITHUB_WORKSPACE, 'release-bundle/upload');
-          const teamId = process.env.H3_DESKTOP_APPLE_TEAM_ID;
-          const ffprobeLock = loadFfprobeLock(process.cwd());
-          const ffmpegLock = loadFfmpegRuntimeLock(process.cwd());
-          for (const platform of ['macos-arm64', 'macos-x64']) {
-            try {
-              const verification = JSON.parse(fs.readFileSync(
-                path.join(artifactDir, `release-verification-${platform}.json`),
-                'utf8',
-              ));
-              const suffix = platform === 'macos-arm64' ? '-mac-arm64' : '-mac-x64';
-              const platformFiles = fs.readdirSync(artifactDir)
-                .filter((name) => name.includes(`-${version}${suffix}`));
-              const find = (extension) => {
-                const matches = platformFiles.filter((name) => name.endsWith(extension));
-                if (matches.length !== 1) {
-                  throw new Error(`RAW_SIGNATURE_FILE_AMBIGUOUS:${platform}:${extension}:${matches.length}`);
-                }
-                return path.join(artifactDir, matches[0]);
-              };
-              verifyArtifactSignature({
-                platform,
-                update_zip: find('.zip'),
-                installer_dmg: find('.dmg'),
-                installer_pkg: find('.pkg'),
-                app_version: version,
-                team_id: teamId,
-                ffprobe: {
-                  lock: ffprobeLock,
-                  manifest_sha256: verification?.ffprobe?.manifest_sha256,
-                },
-                ffmpeg: {
-                  lock: ffmpegLock,
-                  manifest_sha256: verification?.ffmpeg?.manifest_sha256,
-                },
-              });
-              console.log(`raw_signature_ok:${platform}`);
-            } catch (error) {
-              console.error(`raw_signature_error:${platform}:${
-                error instanceof Error ? error.message : String(error)
-              }`);
-              process.exitCode = 1;
-              break;
-            }
-          }
-          NODE
+          node scripts/release/release.mjs \
+            --phase verify-native --platform macos-pair --channel stable \
+            --version "${TAG#v}" --tag "$TAG" --source-sha "$SHA" --rid "$RID" \
+            --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
+            --source-root "$GITHUB_WORKSPACE/src" \
+            --source-evidence "$RUNNER_TEMP/source-evidence.json" \
+            --require-macos-pkg \
+            2>&1 | tee "$RUNNER_TEMP/macos-pair-verify-native.log"
       - name: mark-publish-start
         run: |
           set -euo pipefail
@@ -388,69 +308,13 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/src"
-          cat > "$RUNNER_TEMP/macos-publish-fetch.mjs" <<'NODE'
-          // 旧冻结脚本固定使用 up-z0 上传域，GitHub macOS runner 上可能超过
-          // Node 内置 fetch 的 300 秒响应上限。这里仅替换发布进程的网络传输层：
-          // 使用七牛桶区查询返回的官方主域与备用域，并保留同一上传令牌和业务校验。
-          import { createRequire } from 'node:module';
-          import { join } from 'node:path';
-          const require = createRequire(join(process.cwd(), 'package.json'));
-          const { Agent, FormData, fetch: undiciFetch } = require('undici');
-          const dispatcher = new Agent({
-            connectTimeout: 60_000,
-            headersTimeout: 15 * 60_000,
-            bodyTimeout: 30 * 60_000,
-          });
-          const legacyUploadOrigin = 'https://up-z0.qiniup.com';
-          const uploadHosts = [
-            'upload.qiniup.com',
-            'upload-jjh.qiniup.com',
-            'upload-xs.qiniup.com',
-          ];
-          const errorCode = (error) => (
-            error?.cause?.code ?? error?.code ?? error?.name ?? 'UNKNOWN'
-          );
-          globalThis.FormData = FormData;
-          globalThis.fetch = async (input, init = {}) => {
-            const raw = typeof input === 'string'
-              ? input
-              : input instanceof URL
-                ? input.href
-                : input.url;
-            const target = String(raw);
-            if (!target.startsWith(`${legacyUploadOrigin}/`)) {
-              try {
-                return await undiciFetch(input, { ...init, dispatcher });
-              } catch (error) {
-                console.error(`publish_fetch_error:${errorCode(error)}`);
-                throw error;
-              }
-            }
-            const suffix = target.slice(legacyUploadOrigin.length);
-            let lastError;
-            for (const host of uploadHosts) {
-              try {
-                return await undiciFetch(
-                  `https://${host}${suffix}`,
-                  {
-                    ...init,
-                    dispatcher,
-                    signal: AbortSignal.timeout(15 * 60_000),
-                  },
-                );
-              } catch (error) {
-                lastError = error;
-                console.error(`publish_upload_error:${host}:${errorCode(error)}`);
-              }
-            }
-            throw lastError;
-          };
-          NODE
-          node --check "$RUNNER_TEMP/macos-publish-fetch.mjs"
-          node --import "$RUNNER_TEMP/macos-publish-fetch.mjs" scripts/release/publish.mjs \
-            --execute --platform macos-pair --channel stable \
-            --version "${TAG#v}" --source-sha "$SHA" \
+          node scripts/release/release.mjs \
+            --phase execute --platform macos-pair --channel stable \
+            --version "${TAG#v}" --tag "$TAG" --source-sha "$SHA" --rid "$RID" \
             --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
+            --source-root "$GITHUB_WORKSPACE/src" \
+            --source-evidence "$RUNNER_TEMP/source-evidence.json" \
+            --require-macos-pkg \
             2>&1 | tee "$RUNNER_TEMP/macos-pair-publish.log"
       - name: verify-publish-receipts
         run: |
@@ -474,6 +338,7 @@ jobs:
               || receipt.channel !== 'stable'
               || receipt.platform !== platform
               || receipt.version !== version
+              || receipt.tag !== process.env.TAG
               || receipt.source_sha !== process.env.SHA
               || receipt.release_id
                 !== `ai-studio-desktop-v${version}-${process.env.SHA.slice(0, 12)}-${platform}`
@@ -483,6 +348,13 @@ jobs:
               || !receipt.current.includes(`/stable/${platform}/`)
               || typeof receipt.manifest_sha256 !== 'string'
               || !/^[0-9a-f]{64}$/.test(receipt.manifest_sha256)
+              || receipt.release_identity?.file_name !== 'release-identity.json'
+              || !/^[0-9a-f]{64}$/.test(receipt.release_identity?.sha256 ?? '')
+              || !/^[0-9a-f]{64}$/.test(receipt.release_identity?.publisher_sha256 ?? '')
+              || !/^[0-9a-f]{64}$/.test(receipt.release_identity?.source_tree_sha256 ?? '')
+              || receipt.release_identity?.build_request_ids?.[platform] !== process.env.RID
+              || receipt.release_identity?.handoff_request_ids?.[platform] !== process.env.RID
+              || receipt.release_identity?.source_commit_time_ms !== receipt.generation
               || !Number.isSafeInteger(receipt.completed_at_ms)
               || receipt.completed_at_ms < startedAtMs
               || receipt.completed_at_ms > checkedAtMs + 60_000
@@ -500,8 +372,13 @@ jobs:
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/build-run-metadata.json
+            ${{ runner.temp }}/source-evidence.json
             ${{ runner.temp }}/macos-pair-publish.started_at_ms
+            ${{ runner.temp }}/macos-pair-preflight.log
             ${{ runner.temp }}/macos-pair-dry-run.log
+            ${{ runner.temp }}/macos-pair-verify-native.log
             ${{ runner.temp }}/macos-pair-publish.log
+            ${{ github.workspace }}/src/dist/release-phases/**.json
+            ${{ github.workspace }}/release-bundle/upload/release-identity.json
             ${{ github.workspace }}/release-bundle/macos-arm64-publish-receipt.json
             ${{ github.workspace }}/release-bundle/macos-x64-publish-receipt.json
