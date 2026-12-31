@@ -305,6 +305,65 @@ jobs:
             --version "${TAG#v}" --source-sha "$SHA" \
             --artifact-dir "$GITHUB_WORKSPACE/release-bundle/upload" \
             2>&1 | tee "$RUNNER_TEMP/macos-pair-dry-run.log"
+      - name: diagnose-raw-macos-signatures
+        env:
+          H3_DESKTOP_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/src"
+          node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { verifyArtifactSignature } from './scripts/release/verify-artifact-signatures.mjs';
+          import { loadFfprobeLock } from './scripts/release/ffprobe/bundle-contract.mjs';
+          import { loadFfmpegRuntimeLock } from './scripts/release/ffmpeg/runtime-contract.mjs';
+
+          const version = process.env.TAG.replace(/^v/, '');
+          const artifactDir = path.join(process.env.GITHUB_WORKSPACE, 'release-bundle/upload');
+          const teamId = process.env.H3_DESKTOP_APPLE_TEAM_ID;
+          const ffprobeLock = loadFfprobeLock(process.cwd());
+          const ffmpegLock = loadFfmpegRuntimeLock(process.cwd());
+          for (const platform of ['macos-arm64', 'macos-x64']) {
+            try {
+              const verification = JSON.parse(fs.readFileSync(
+                path.join(artifactDir, `release-verification-${platform}.json`),
+                'utf8',
+              ));
+              const suffix = platform === 'macos-arm64' ? '-mac-arm64' : '-mac-x64';
+              const platformFiles = fs.readdirSync(artifactDir)
+                .filter((name) => name.includes(`-${version}${suffix}`));
+              const find = (extension) => {
+                const matches = platformFiles.filter((name) => name.endsWith(extension));
+                if (matches.length !== 1) {
+                  throw new Error(`RAW_SIGNATURE_FILE_AMBIGUOUS:${platform}:${extension}:${matches.length}`);
+                }
+                return path.join(artifactDir, matches[0]);
+              };
+              verifyArtifactSignature({
+                platform,
+                update_zip: find('.zip'),
+                installer_dmg: find('.dmg'),
+                installer_pkg: find('.pkg'),
+                team_id: teamId,
+                ffprobe: {
+                  lock: ffprobeLock,
+                  manifest_sha256: verification?.ffprobe?.manifest_sha256,
+                },
+                ffmpeg: {
+                  lock: ffmpegLock,
+                  manifest_sha256: verification?.ffmpeg?.manifest_sha256,
+                },
+              });
+              console.log(`raw_signature_ok:${platform}`);
+            } catch (error) {
+              console.error(`raw_signature_error:${platform}:${
+                error instanceof Error ? error.message : String(error)
+              }`);
+              process.exitCode = 1;
+              break;
+            }
+          }
+          NODE
       - name: mark-publish-start
         run: |
           set -euo pipefail
