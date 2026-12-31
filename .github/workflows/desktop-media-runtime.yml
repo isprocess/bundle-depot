@@ -129,10 +129,22 @@ jobs:
             bash "$GITHUB_WORKSPACE/.github/bin/download-pinned.sh" "$@"
           }
           if [[ "$TARGET" == windows-x64 ]]; then
+            SEVEN_ZIP="/c/Program Files/7-Zip/7z.exe"
+            [[ -x "$SEVEN_ZIP" ]] || SEVEN_ZIP="$(command -v 7z)"
             GIT_BASH_SHORT_ROOT="$(cygpath -u "$RUNNER_TEMP")/git-short"
             GIT_BASH_SHORT_WIN="$(cygpath -w "$GIT_BASH_SHORT_ROOT")"
             GIT_ROOT_WIN="$(cygpath -w /)"
             MSYS_NO_PATHCONV=1 cmd.exe /c mklink /J "$GIT_BASH_SHORT_WIN" "$GIT_ROOT_WIN" >/dev/null
+            GCC_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].compiler.download_url)' "$(cygpath -w "$LOCK")")"
+            GCC_BYTES="$(node -e 'const x=require(process.argv[1]); process.stdout.write(String(x.toolchain["windows-x64"].compiler.bytes))' "$(cygpath -w "$LOCK")")"
+            GCC_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].compiler.sha256)' "$(cygpath -w "$LOCK")")"
+            GCC_ARCHIVE="$RUNNER_TEMP/mingw-gcc-16.2.0.7z"
+            GCC_DIR="$RUNNER_TEMP/mingw-gcc-16.2.0"
+            download_pinned "$GCC_URL" "$GCC_BYTES" "$GCC_SHA256" "$GCC_ARCHIVE" mingw-gcc
+            mkdir -p "$GCC_DIR"
+            "$SEVEN_ZIP" x -y -o"$(cygpath -w "$GCC_DIR")" "$GCC_ARCHIVE" >/dev/null
+            GCC_EXE="$GCC_DIR/mingw64/bin/gcc.exe"
+            test -f "$GCC_EXE"
             MAKE_URL="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].make.download_url)' "$(cygpath -w "$LOCK")")"
             MAKE_BYTES="$(node -e 'const x=require(process.argv[1]); process.stdout.write(String(x.toolchain["windows-x64"].make.bytes))' "$(cygpath -w "$LOCK")")"
             MAKE_SHA256="$(node -e 'const x=require(process.argv[1]); process.stdout.write(x.toolchain["windows-x64"].make.sha256)' "$(cygpath -w "$LOCK")")"
@@ -141,8 +153,6 @@ jobs:
             ZSTD_DIR="$RUNNER_TEMP/msys2-make-zstd"
             MAKE_DIR="$RUNNER_TEMP/msys2-make-4.4.1"
             mkdir -p "$ZSTD_DIR" "$MAKE_DIR"
-            SEVEN_ZIP="/c/Program Files/7-Zip/7z.exe"
-            [[ -x "$SEVEN_ZIP" ]] || SEVEN_ZIP="$(command -v 7z)"
             "$SEVEN_ZIP" x -y -o"$(cygpath -w "$ZSTD_DIR")" "$MAKE_ARCHIVE" >/dev/null
             "$SEVEN_ZIP" x -y -o"$(cygpath -w "$MAKE_DIR")" "$ZSTD_DIR/msys2-make.pkg.tar" >/dev/null
             MAKE_EXE="$MAKE_DIR/usr/bin/make.exe"
@@ -159,11 +169,11 @@ jobs:
             test -f "$MAKE_EXE"
             test -f "$NASM_EXE"
             echo "H3_MEDIA_BASH=$(cygpath -w "$GIT_BASH_SHORT_ROOT/usr/bin/bash.exe")" >> "$GITHUB_ENV"
-            echo "H3_MEDIA_GCC=$(cygpath -w "$(command -v gcc)")" >> "$GITHUB_ENV"
+            echo "H3_MEDIA_GCC=$(cygpath -w "$GCC_EXE")" >> "$GITHUB_ENV"
             echo "H3_MEDIA_MAKE=$(cygpath -w "$MAKE_EXE")" >> "$GITHUB_ENV"
             echo "H3_MEDIA_NASM=$(cygpath -w "$NASM_EXE")" >> "$GITHUB_ENV"
             echo "H3_MEDIA_SOURCE_CACHE=$(cygpath -w "$RUNNER_TEMP/h3-media-source-cache")" >> "$GITHUB_ENV"
-            "$(cygpath -w "$(command -v gcc)")" --version | sed -n '1p'
+            "$GCC_EXE" --version | sed -n '1p'
             "$MAKE_EXE" --version | sed -n '1,2p'
             "$NASM_EXE" -v
           else
@@ -183,7 +193,10 @@ jobs:
             make -j"$(sysctl -n hw.ncpu)"
             make install
             H3_MEDIA_NASM="$NASM_PREFIX/bin/nasm"
-            echo "H3_MEDIA_CLANG=$(xcrun --find clang)" >> "$GITHUB_ENV"
+            # /usr/bin/clang 是 Apple 的 xcrun 驱动，会自动选择当前 SDK；直接取
+            # xcrun --find clang 的实体路径不会自动补 -isysroot。
+            test -x /usr/bin/clang
+            echo "H3_MEDIA_CLANG=/usr/bin/clang" >> "$GITHUB_ENV"
             echo "H3_MEDIA_MAKE=/usr/bin/make" >> "$GITHUB_ENV"
             echo "H3_MEDIA_NASM=$H3_MEDIA_NASM" >> "$GITHUB_ENV"
             echo "H3_MEDIA_SOURCE_CACHE=$RUNNER_TEMP/h3-media-source-cache" >> "$GITHUB_ENV"
